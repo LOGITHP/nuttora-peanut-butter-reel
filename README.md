@@ -2,6 +2,8 @@
 
 Reproducible Python + Three.js + FFmpeg pipeline for a **48-second, `2160×3840` (9:16), `30 fps`** product launch reel for **Nuttora Peanut Butter** (*"Purely Roasted. Honestly Spread."*).
 
+> **Final 4K Rendered Video (Google Drive):** [Watch / Download `nuttora_peanut_butter_4k_reel.mp4`](https://drive.google.com/open?id=1V-iumRnrexV-Dhu67vvMs9vJMmggyGbv&usp=drive_fs)
+
 ![Final 4K Contact Sheet](nuttora-reel/assets/debug/final_4k_contact_sheet.jpg)
 
 ## Reel Structure (10 Beats)
@@ -60,5 +62,5 @@ Output master: `nuttora_peanut_butter_4k_reel.mp4` (`2160×3840`, 30 fps, H.264 
 ## Third-Party Assets & Licensing
 
 - **Music bed (`music_bed.mp3`, excluded from git):** *"Just Keep Walking"* by Michael Ramir C. via Mixkit (`https://assets.mixkit.co/music/963/963.mp3`), under the Mixkit Stock Music Free License (not redistributed standalone in this repository — `build_audio_v2.py` downloads it during build).
-- **Rendered master & raw AI clips:** Excluded from git due to size (`nuttora_peanut_butter_4k_reel.mp4` is ~130 MB, over GitHub's 100 MB per-file limit). Upload the final MP4 as a GitHub Release asset or track with Git LFS if desired.
+- **Rendered master & raw AI clips:** Excluded from git due to size (`nuttora_peanut_butter_4k_reel.mp4` is ~130 MB, over GitHub's 100 MB per-file limit). The final 4K video is hosted on [Google Drive](https://drive.google.com/open?id=1V-iumRnrexV-Dhu67vvMs9vJMmggyGbv&usp=drive_fs).
 - **Visual identity note:** Built as a peanut-butter concept expansion aligned with `nuttora.com`'s palette (`#2f4a3a`, `#fdfbf6`, `#f7f1e4`, `#171512`) and typography (`Fraunces` + `Inter`).
