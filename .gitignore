@@ -1,0 +1,36 @@
+# Final 4K rendered master (130+ MB exceeds GitHub's 100 MB file limit — attach via GitHub Release or Git LFS)
+nuttora_peanut_butter_4k_reel.mp4
+
+# Raw AI source video clips & generated intermediate videos
+AI clips/
+nuttora-reel/assets/clips_branded/
+
+# Regenerable 3D frame sequences & scratch renders
+nuttora-reel/assets/renders/turntable/
+nuttora-reel/assets/renders/exploded/
+nuttora-reel/assets/renders/lineup/
+nuttora-reel/assets/renders/launch_hero/
+nuttora-reel/assets/renders/*_test.png
+nuttora-reel/assets/renders/turntable_anchors.json
+nuttora-reel/assets/renders/lineup_anchors.json
+nuttora-reel/assets/renders/launch_hero_anchors.json
+
+# Regenerable audio intermediates & third-party music bed (Mixkit forbids standalone audio redistribution)
+nuttora-reel/assets/audio/*.wav
+nuttora-reel/assets/audio/*_raw.mp3
+nuttora-reel/assets/audio/music_bed.mp3
+
+# Headless Chrome caches & scratch debug images
+nuttora-reel/assets/debug/chrome_prof_*/
+nuttora-reel/assets/debug/grid_*.jpg
+nuttora-reel/assets/debug/zoom_*.jpg
+nuttora-reel/assets/debug/swing_*.jpg
+nuttora-reel/assets/debug/fit_*.jpg
+nuttora-reel/assets/debug/check_*.jpg
+nuttora-reel/assets/debug/branded_*.jpg
+
+# Python & OS artifacts
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

@@ -1,0 +1,93 @@
+{
+  "total_duration": 48.0,
+  "voice": "en-US-AvaMultilingualNeural",
+  "master_file": "assets/audio/audio_master_48s.wav",
+  "music_file": "assets/audio/music_bed.mp3",
+  "loudness": {
+    "I_LUFS": -15.4,
+    "LRA_LU": 2.1,
+    "TP_dBFS": -1.2
+  },
+  "lines": [
+    {
+      "id": "vo_01",
+      "text": "Nuttora. Crafted by nature.",
+      "duration": 2.42,
+      "file": "assets/audio/vo_01.wav",
+      "start": 0.25,
+      "end": 2.67
+    },
+    {
+      "id": "vo_02",
+      "text": "Meet our newest creation \u2014 Nuttora Peanut Butter.",
+      "duration": 3.41,
+      "file": "assets/audio/vo_02.wav",
+      "start": 3.8,
+      "end": 7.21
+    },
+    {
+      "id": "vo_03",
+      "text": "Clear glass. Matte forest lid. Cotton-feel label.",
+      "duration": 4.22,
+      "file": "assets/audio/vo_03.wav",
+      "start": 7.75,
+      "end": 11.97
+    },
+    {
+      "id": "vo_04",
+      "text": "Thoughtfully crafted for your morning table.",
+      "duration": 2.33,
+      "file": "assets/audio/vo_04.wav",
+      "start": 13.45,
+      "end": 15.78
+    },
+    {
+      "id": "vo_05",
+      "text": "Small-batch roasted peanuts, with zero palm oil.",
+      "duration": 3.36,
+      "file": "assets/audio/vo_05.wav",
+      "start": 17.85,
+      "end": 21.21
+    },
+    {
+      "id": "vo_06",
+      "text": "Rich, silky texture \u2014 naturally sweetened, never heavy.",
+      "duration": 4.44,
+      "file": "assets/audio/vo_06.wav",
+      "start": 21.69,
+      "end": 26.13
+    },
+    {
+      "id": "vo_07",
+      "text": "Classic Creamy, Dark Crunch, or Jaggery Gold.",
+      "duration": 3.75,
+      "file": "assets/audio/vo_07.wav",
+      "start": 26.6,
+      "end": 30.35
+    },
+    {
+      "id": "vo_08",
+      "text": "Three spreads, one honest name. Nuttora Peanut Butter.",
+      "duration": 3.86,
+      "file": "assets/audio/vo_08.wav",
+      "start": 31.05,
+      "end": 34.91
+    },
+    {
+      "id": "vo_09",
+      "text": "Launching at just two ninety-nine for three fifty grams.",
+      "duration": 3.81,
+      "file": "assets/audio/vo_09.wav",
+      "start": 36.45,
+      "end": 40.26
+    },
+    {
+      "id": "vo_10",
+      "text": "Purely roasted. Honestly spread. Nuttora.",
+      "duration": 3.73,
+      "file": "assets/audio/vo_10.wav",
+      "start": 41.45,
+      "end": 45.18
+    }
+  ]
+}

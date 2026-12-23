@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en" data-composition-variables='[
+  {"id":"brand-name","type":"string","label":"Brand Name","default":"NUTTORA"},
+  {"id":"product-name","type":"string","label":"Product Name","default":"Peanut Butter"},
+  {"id":"launch-price","type":"string","label":"Concept Launch Price","default":"₹299 / 350 g"},
+  {"id":"color-ground","type":"color","label":"Ground","default":"#fdfbf6"},
+  {"id":"color-cream","type":"color","label":"Cream","default":"#f7f1e4"},
+  {"id":"color-secondary","type":"color","label":"Brand Green","default":"#2f4a3a"},
+  {"id":"color-ink","type":"color","label":"Ink","default":"#171512"},
+  {"id":"color-accent","type":"color","label":"Peanut Amber","default":"#b86b24"}
+]'>
+<head>
+  <meta charset="utf-8" />
+  <title>Nuttora Peanut Butter — 4K Concept Reel</title>
+  <style>
+    @font-face { font-family: 'Fraunces'; font-weight: 600; src: url('assets/fonts/Fraunces-normal-600.woff') format('woff'); }
+    @font-face { font-family: 'Fraunces'; font-weight: 500; font-style: italic; src: url('assets/fonts/Fraunces-italic-500.woff') format('woff'); }
+    @font-face { font-family: 'Inter'; font-weight: 500; src: url('assets/fonts/Inter-normal-500.woff') format('woff'); }
+    @font-face { font-family: 'Inter'; font-weight: 600; src: url('assets/fonts/Inter-normal-600.woff') format('woff'); }
+    html, body { margin: 0; background: var(--color-cream); font-family: Inter, sans-serif; }
+  </style>
+</head>
+<body>
+  <!-- HyperFrames-compatible root composition manifest for the rendered 4K reel -->
+  <div id="root" data-composition-id="main" data-start="0" data-duration="48" data-width="2160" data-height="3840">
+    <video id="master-reel" class="clip" src="../nuttora_peanut_butter_4k_reel.mp4" data-start="0" data-duration="48" data-track-index="1" data-has-audio="true" playsinline style="position:absolute;left:0;top:0;width:2160px;height:3840px;object-fit:contain"></video>
+  </div>
+</body>
+</html>

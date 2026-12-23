@@ -1,0 +1,62 @@
+[
+  {
+    "id": "vo_01",
+    "text": "Nuttora. Crafted by nature.",
+    "duration": 2.42,
+    "file": "assets/audio/vo_01.wav"
+  },
+  {
+    "id": "vo_02",
+    "text": "Meet our newest creation \u2014 Nuttora Peanut Butter.",
+    "duration": 3.41,
+    "file": "assets/audio/vo_02.wav"
+  },
+  {
+    "id": "vo_03",
+    "text": "Clear glass. Matte forest lid. Cotton-feel label.",
+    "duration": 4.22,
+    "file": "assets/audio/vo_03.wav"
+  },
+  {
+    "id": "vo_04",
+    "text": "Thoughtfully crafted for your morning table.",
+    "duration": 2.33,
+    "file": "assets/audio/vo_04.wav"
+  },
+  {
+    "id": "vo_05",
+    "text": "Small-batch roasted peanuts, with zero palm oil.",
+    "duration": 3.36,
+    "file": "assets/audio/vo_05.wav"
+  },
+  {
+    "id": "vo_06",
+    "text": "Rich, silky texture \u2014 naturally sweetened, never heavy.",
+    "duration": 4.44,
+    "file": "assets/audio/vo_06.wav"
+  },
+  {
+    "id": "vo_07",
+    "text": "Classic Creamy, Dark Crunch, or Jaggery Gold.",
+    "duration": 3.75,
+    "file": "assets/audio/vo_07.wav"
+  },
+  {
+    "id": "vo_08",
+    "text": "Three spreads, one honest name. Nuttora Peanut Butter.",
+    "duration": 3.86,
+    "file": "assets/audio/vo_08.wav"
+  },
+  {
+    "id": "vo_09",
+    "text": "Launching at just two ninety-nine for three fifty grams.",
+    "duration": 3.81,
+    "file": "assets/audio/vo_09.wav"
+  },
+  {
+    "id": "vo_10",
+    "text": "Purely roasted. Honestly spread. Nuttora.",
+    "duration": 3.73,
+    "file": "assets/audio/vo_10.wav"
+  }
+]

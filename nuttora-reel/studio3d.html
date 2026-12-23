@@ -1,0 +1,1828 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Nuttora 3D Studio Renderer</title>
+<style>
+  @font-face { font-family: 'Fraunces'; font-weight: 600; src: url('assets/fonts/Fraunces-normal-600.woff') format('woff'); }
+  @font-face { font-family: 'Fraunces'; font-weight: 500; font-style: italic; src: url('assets/fonts/Fraunces-italic-500.woff') format('woff'); }
+  @font-face { font-family: 'Inter'; font-weight: 500; src: url('assets/fonts/Inter-normal-500.woff') format('woff'); }
+  @font-face { font-family: 'Inter'; font-weight: 600; src: url('assets/fonts/Inter-normal-600.woff') format('woff'); }
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #efe6d5; width: 100%; height: 100%; }
+  canvas { display: block; width: 100%; height: 100%; }
+</style>
+<script src="lib/three.min.js"></script>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const params = new URLSearchParams(location.search);
+const MODE = params.get('mode') || 'turntable';
+const W = parseInt(params.get('w') || '1080', 10);
+const H = parseInt(params.get('h') || '1920', 10);
+const FPS = parseInt(params.get('fps') || '30', 10);
+const DUR = parseFloat(params.get('dur') || '4.0');
+const TEST_T = params.get('test_t');
+const SAVE = params.get('save') === '1';
+
+const canvas = document.getElementById('c');
+canvas.width = W;
+canvas.height = H;
+
+const renderer = new THREE.WebGLRenderer({
+  canvas,
+  antialias: true,
+  preserveDrawingBuffer: true,
+  alpha: false,
+  powerPreference: 'high-performance',
+});
+renderer.setSize(W, H, false);
+renderer.setPixelRatio(1);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.94;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+const MAX_ANISO = Math.min(8, renderer.capabilities.getMaxAnisotropy() || 8);
+
+const scene = new THREE.Scene();
+
+// ============================================================
+// DETERMINISTIC PRNG & SMOOTH 2D VALUE/FBM NOISE
+// ============================================================
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function() {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function makePeriodicNoise(gridSize, seed) {
+  const rng = mulberry32(seed);
+  const g = new Float32Array(gridSize * gridSize);
+  for (let i = 0; i < g.length; i++) g[i] = rng();
+  const s = (t) => t * t * (3 - 2 * t);
+  return function(u, v) {
+    // u, v in [0, 1), tileable in both axes
+    const x = ((u % 1) + 1) % 1 * gridSize;
+    const y = ((v % 1) + 1) % 1 * gridSize;
+    const x0 = Math.floor(x) % gridSize;
+    const y0 = Math.floor(y) % gridSize;
+    const x1 = (x0 + 1) % gridSize;
+    const y1 = (y0 + 1) % gridSize;
+    const fx = s(x - Math.floor(x));
+    const fy = s(y - Math.floor(y));
+    const a = g[y0 * gridSize + x0];
+    const b = g[y0 * gridSize + x1];
+    const c = g[y1 * gridSize + x0];
+    const d = g[y1 * gridSize + x1];
+    return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy;
+  };
+}
+
+function hexToRgb(hex) {
+  const n = parseInt(hex.replace('#', ''), 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+function lerp(a, b, t) { return a + (b - a) * t; }
+function clamp01(x) { return Math.max(0, Math.min(1, x)); }
+function clamp255(x) { return x < 0 ? 0 : (x > 255 ? 255 : x | 0); }
+
+function finalizeTex(c, isColor, repeatX = 1, repeatY = 1, clampEdge = false) {
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  t.wrapS = clampEdge ? THREE.ClampToEdgeWrapping : THREE.RepeatWrapping;
+  t.wrapT = clampEdge ? THREE.ClampToEdgeWrapping : THREE.RepeatWrapping;
+  t.repeat.set(repeatX, repeatY);
+  t.anisotropy = MAX_ANISO;
+  t.needsUpdate = true;
+  return t;
+}
+
+// ============================================================
+// 1. REAL STUDIO SOFTBOX ENVIRONMENT (PMREMGenerator)
+// ============================================================
+function buildStudioEnvironment() {
+  const envScene = new THREE.Scene();
+
+  // Warm architectural plaster room enclosure (warm ceiling, balanced walls, grounded dark-espresso bounce floor)
+  const roomGeo = new THREE.BoxGeometry(28, 20, 28);
+  const roomMats = [
+    new THREE.MeshBasicMaterial({ color: 0xe6dac6, side: THREE.BackSide }), // +X right wall
+    new THREE.MeshBasicMaterial({ color: 0xede2cf, side: THREE.BackSide }), // -X left wall
+    new THREE.MeshBasicMaterial({ color: 0xf4ede0, side: THREE.BackSide }), // +Y ceiling
+    new THREE.MeshBasicMaterial({ color: 0x725e48, side: THREE.BackSide }), // -Y floor (rich warm dark bounce!)
+    new THREE.MeshBasicMaterial({ color: 0xe9ddca, side: THREE.BackSide }), // +Z front wall behind camera
+    new THREE.MeshBasicMaterial({ color: 0xdfd2bc, side: THREE.BackSide }), // -Z backdrop wall
+  ];
+  envScene.add(new THREE.Mesh(roomGeo, roomMats));
+
+  // Helper to create HDR-bright softbox panels & matte black negative-fill flags
+  function addPanel(w, h, pos, lookAtPos, r, g, b, mult = 1.0) {
+    const col = new THREE.Color().setRGB(r * mult, g * mult, b * mult);
+    const mat = new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide, toneMapped: false });
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+    mesh.position.set(pos[0], pos[1], pos[2]);
+    mesh.lookAt(lookAtPos[0], lookAtPos[1], lookAtPos[2]);
+    envScene.add(mesh);
+    return mesh;
+  }
+
+  // Huge Left Morning Daylight Window (smooth diffused softbox -> long curved glass reflection, zero dot glare!)
+  const winGroup = new THREE.Group();
+  const winCanvas = document.createElement('canvas');
+  winCanvas.width = 512; winCanvas.height = 512;
+  const wctx = winCanvas.getContext('2d');
+  const wg = wctx.createLinearGradient(0, 0, 512, 512);
+  wg.addColorStop(0.0, '#fffdf7');
+  wg.addColorStop(0.65, '#fff3de');
+  wg.addColorStop(1.0, '#f0dcba');
+  wctx.fillStyle = wg;
+  wctx.fillRect(0, 0, 512, 512);
+  // Subtle wide-spaced soft architectural window mullions
+  wctx.fillStyle = 'rgba(58, 46, 36, 0.68)';
+  wctx.fillRect(248, 0, 16, 512);
+  wctx.fillRect(0, 290, 512, 14);
+  wctx.strokeStyle = 'rgba(48, 38, 30, 0.72)';
+  wctx.lineWidth = 18;
+  wctx.strokeRect(9, 9, 494, 494);
+  const winTex = new THREE.CanvasTexture(winCanvas);
+  winTex.colorSpace = THREE.SRGBColorSpace;
+  const winMat = new THREE.MeshBasicMaterial({
+    map: winTex,
+    color: new THREE.Color().setRGB(2.45, 2.28, 2.02),
+    side: THREE.DoubleSide,
+    toneMapped: false,
+  });
+  const winMesh = new THREE.Mesh(new THREE.PlaneGeometry(7.2, 14.0), winMat);
+  winMesh.position.set(-9.5, 3.6, 5.8);
+  winMesh.lookAt(0, 1.2, 0);
+  winGroup.add(winMesh);
+  envScene.add(winGroup);
+
+  // Soft tall left-front strip right near camera edge (sleek curved vertical glass highlight!)
+  addPanel(1.3, 16.0, [-5.6, 2.4, 8.8], [0, 1.2, 0], 1.0, 0.96, 0.89, 2.45);
+
+  // Overhead warm silk diffuser softbox (soft controlled highlight, never blows out PB top!)
+  addPanel(8.5, 6.8, [-1.4, 9.8, 1.4], [0, 1.4, 0], 1.0, 0.95, 0.86, 1.45);
+
+  // Right warm cream tall strip card (wraps sleek reflection around right jar flank)
+  addPanel(1.9, 15.0, [8.8, 2.4, 5.2], [0, 1.2, 0], 1.0, 0.94, 0.84, 1.65);
+
+  // Back-right crisp cool-daylight rim strip (separates forest-green lid & glass edge cleanly!)
+  addPanel(2.0, 15.0, [6.4, 3.0, -7.8], [0, 1.3, 0], 0.92, 0.96, 1.0, 2.95);
+
+  // Back-left gentle sage-tinted rim strip (reveals rich botanical #2f4a3a green lid contour!)
+  addPanel(2.4, 14.0, [-7.2, 2.8, -7.4], [0, 1.3, 0], 0.82, 0.96, 0.88, 1.95);
+
+  // Studio NEGATIVE FILL flags (pro glass-photography secret: crisp dark edges inside clear glass!)
+  addPanel(3.4, 14.0, [-10.4, 1.5, -1.5], [0, 1.2, 0], 0.05, 0.04, 0.03, 1.0);
+  addPanel(3.2, 14.0, [10.3, 1.5, -0.6], [0, 1.2, 0], 0.06, 0.05, 0.04, 1.0);
+  // Subtle lower warm amber tabletop bounce disc
+  const bounceGeo = new THREE.CircleGeometry(7.0, 48);
+  const bounceMat = new THREE.MeshBasicMaterial({ color: 0x9b7950, side: THREE.DoubleSide });
+  const bounceDisc = new THREE.Mesh(bounceGeo, bounceMat);
+  bounceDisc.rotation.x = -Math.PI / 2;
+  bounceDisc.position.y = -3.8;
+  envScene.add(bounceDisc);
+
+  // Subtle upper-front softbox ring for gold lid embossing sparkle
+  addPanel(3.2, 1.4, [1.8, 8.8, 6.2], [0, 2.3, 0], 1.0, 0.95, 0.86, 2.35);
+
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  pmrem.compileEquirectangularShader();
+  const envRT = pmrem.fromScene(envScene, 0.032);
+  pmrem.dispose();
+  return envRT.texture;
+}
+
+scene.environment = buildStudioEnvironment();
+
+// ============================================================
+// 2. WARM SEAMLESS STUDIO BACKDROP (Matches real morning kitchen!)
+// ============================================================
+function makeBackdropTex(variant) {
+  const bc = document.createElement('canvas');
+  bc.width = 1024; bc.height = 1920;
+  const ctx = bc.getContext('2d');
+  const bg = ctx.createLinearGradient(0, 0, 0, 1920);
+  if (variant === 'launch_hero') {
+    bg.addColorStop(0.0, '#f9f5ec');
+    bg.addColorStop(0.45, '#f0e6d4');
+    bg.addColorStop(0.76, '#e0cfb3');
+    bg.addColorStop(1.0, '#cbb492');
+  } else if (variant === 'exploded') {
+    bg.addColorStop(0.0, '#f5eee0');
+    bg.addColorStop(0.55, '#e8dcc6');
+    bg.addColorStop(0.84, '#d8c5a6');
+    bg.addColorStop(1.0, '#c3ac88');
+  } else {
+    bg.addColorStop(0.0, '#f4ecdc');
+    bg.addColorStop(0.52, '#e8dac2');
+    bg.addColorStop(0.78, '#d8c4a4');
+    bg.addColorStop(1.0, '#c5ae8a');
+  }
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, 1024, 1920);
+
+  // Soft morning sunlight pool from upper-left window
+  const sun = ctx.createRadialGradient(180, 420, 40, 260, 680, 980);
+  sun.addColorStop(0.0, 'rgba(255, 250, 236, 0.56)');
+  sun.addColorStop(0.45, 'rgba(255, 246, 224, 0.18)');
+  sun.addColorStop(1.0, 'rgba(220, 200, 168, 0.0)');
+  ctx.fillStyle = sun;
+  ctx.fillRect(0, 0, 1024, 1920);
+
+  // Soft subtle diagonal sunlit plaster shadow bands (extremely delicate — echoes real kitchen window light!)
+  ctx.save();
+  ctx.globalAlpha = 0.035;
+  ctx.translate(-120, 260);
+  ctx.rotate(-0.34);
+  const bandGrad = ctx.createLinearGradient(0, 0, 0, 320);
+  bandGrad.addColorStop(0, 'rgba(92,70,44,0)');
+  bandGrad.addColorStop(0.5, 'rgba(92,70,44,1)');
+  bandGrad.addColorStop(1, 'rgba(92,70,44,0)');
+  ctx.fillStyle = bandGrad;
+  ctx.fillRect(0, 0, 1600, 320);
+  ctx.fillRect(0, 490, 1600, 260);
+  ctx.restore();
+
+  // Gentle vignette at bottom corners for editorial studio depth
+  const vig = ctx.createRadialGradient(512, 920, 360, 512, 1060, 1260);
+  vig.addColorStop(0.0, 'rgba(255,255,255,0.0)');
+  vig.addColorStop(0.75, 'rgba(130,104,72,0.05)');
+  vig.addColorStop(1.0, 'rgba(98,74,48,0.18)');
+  ctx.fillStyle = vig;
+  ctx.fillRect(0, 0, 1024, 1920);
+
+  // Subtle limewash plaster micro-texture
+  const imgData = ctx.getImageData(0, 0, 1024, 1920);
+  const d = imgData.data;
+  const n1 = makePeriodicNoise(10, 42);
+  const n2 = makePeriodicNoise(28, 77);
+  for (let y = 0; y < 1920; y += 2) {
+    for (let x = 0; x < 1024; x += 2) {
+      const m = (n1(x / 1024, y / 1920) * 0.65 + n2(x / 1024, y / 1920) * 0.35 - 0.5) * 11;
+      for (let dy = 0; dy < 2; dy++) {
+        for (let dx = 0; dx < 2; dx++) {
+          const i = ((y + dy) * 1024 + (x + dx)) * 4;
+          d[i] = clamp255(d[i] + m);
+          d[i + 1] = clamp255(d[i + 1] + m * 0.96);
+          d[i + 2] = clamp255(d[i + 2] + m * 0.88);
+        }
+      }
+    }
+  }
+  ctx.putImageData(imgData, 0, 0);
+  return finalizeTex(bc, true, 1, 1, true);
+}
+
+scene.background = makeBackdropTex(MODE);
+
+const camera = new THREE.PerspectiveCamera(28, W / H, 0.1, 100);
+
+// ============================================================
+// 3. STUDIO LIGHTING (Rich daylight key + gentle fill + rim)
+// ============================================================
+const hemi = new THREE.HemisphereLight(0xfff8ec, 0xbba482, 0.52);
+scene.add(hemi);
+
+const keyLight = new THREE.DirectionalLight(0xffefd2, 1.56);
+if (MODE === 'lineup') {
+  // Higher, front-left key keeps Jaggery Gold label totally shadow-free!
+  keyLight.position.set(-2.6, 9.6, 8.2);
+} else if (MODE === 'exploded') {
+  keyLight.position.set(-3.4, 8.8, 6.2);
+} else {
+  keyLight.position.set(-3.8, 7.6, 6.4);
+}
+keyLight.castShadow = true;
+keyLight.shadow.mapSize.set(2048, 2048);
+keyLight.shadow.camera.near = 2;
+keyLight.shadow.camera.far = 26;
+const sBound = MODE === 'lineup' ? 4.8 : 3.4;
+keyLight.shadow.camera.left = -sBound;
+keyLight.shadow.camera.right = sBound;
+keyLight.shadow.camera.top = 6.2;
+keyLight.shadow.camera.bottom = -2.4;
+keyLight.shadow.radius = MODE === 'exploded' ? 11 : 7;
+keyLight.shadow.bias = -0.00018;
+keyLight.shadow.normalBias = 0.022;
+scene.add(keyLight);
+
+const fillLight = new THREE.DirectionalLight(0xf3e8d8, 0.36);
+fillLight.position.set(5.4, 3.0, 4.2);
+scene.add(fillLight);
+
+const rimRight = new THREE.DirectionalLight(0xf4f8ff, 0.92);
+rimRight.position.set(3.2, 4.5, -5.8);
+scene.add(rimRight);
+
+const rimLeft = new THREE.DirectionalLight(0xe4f2e8, 0.54);
+rimLeft.position.set(-4.6, 3.2, -4.5);
+scene.add(rimLeft);
+
+// Warm subtle bounce up under the exploded lid / jar shoulder
+const bounceLight = new THREE.DirectionalLight(0xffdfb2, 0.30);
+bounceLight.position.set(0.5, -3.5, 4.5);
+scene.add(bounceLight);
+
+// ============================================================
+// 4. HONED TRAVERTINE STONE PEDESTAL + SOFT CONTACT SHADOWS
+// ============================================================
+function makeTravertineMaps(w, h, seed, horizontalBand = true) {
+  const cAlb = document.createElement('canvas'); cAlb.width = w; cAlb.height = h;
+  const cBmp = document.createElement('canvas'); cBmp.width = w; cBmp.height = h;
+  const cRgh = document.createElement('canvas'); cRgh.width = w; cRgh.height = h;
+  const aCtx = cAlb.getContext('2d');
+  const bCtx = cBmp.getContext('2d');
+  const rCtx = cRgh.getContext('2d');
+
+  const aImg = aCtx.createImageData(w, h);
+  const bImg = bCtx.createImageData(w, h);
+  const rImg = rCtx.createImageData(w, h);
+  const n1 = makePeriodicNoise(8, seed);
+  const n2 = makePeriodicNoise(18, seed + 13);
+  const n3 = makePeriodicNoise(44, seed + 29);
+  const n4 = makePeriodicNoise(88, seed + 47);
+
+  for (let y = 0; y < h; y++) {
+    const v = y / h;
+    for (let x = 0; x < w; x++) {
+      const u = x / w;
+      const warp = (n1(u, v) - 0.5) * 0.14 + (n2(u * 2, v * 2) - 0.5) * 0.05;
+      const bv = horizontalBand ? (v * 3.8 + warp) : (v * 1.4 + u * 0.7 + warp);
+      const band = Math.sin(bv * Math.PI * 2) * 0.5 + 0.5;
+      const vein = Math.pow(Math.abs(Math.sin((bv * 2.1 + n2(u, v) * 0.6) * Math.PI)), 3.2);
+      const grain = n3(u, v) * 0.6 + n4(u, v) * 0.4;
+
+      // Rich warm honed Roman travertine (#ded0b5 -> #c4ad86 -> #ae946d)
+      let R = lerp(222, 184, band * 0.58 + (1 - vein) * 0.28);
+      let G = lerp(206, 166, band * 0.58 + (1 - vein) * 0.28);
+      let B = lerp(180, 139, band * 0.60 + (1 - vein) * 0.28);
+
+      // Subtle ivory calcite streaks + crisp stone micro-grain
+      const streak = vein > 0.72 ? (vein - 0.72) * 1.9 : 0;
+      R += streak * 18 + (grain - 0.5) * 18;
+      G += streak * 16 + (grain - 0.5) * 16;
+      B += streak * 12 + (grain - 0.5) * 14;
+
+      const idx = (y * w + x) * 4;
+      aImg.data[idx] = clamp255(R);
+      aImg.data[idx + 1] = clamp255(G);
+      aImg.data[idx + 2] = clamp255(B);
+      aImg.data[idx + 3] = 255;
+
+      const bh = clamp255(178 + (grain - 0.5) * 44 - (1 - vein) * 18);
+      bImg.data[idx] = bImg.data[idx + 1] = bImg.data[idx + 2] = bh;
+      bImg.data[idx + 3] = 255;
+
+      // Satin-honed finish (roughness ~ 0.60 -> 0.80)
+      const rh = clamp255(152 + (1 - vein) * 32 + (grain - 0.5) * 28);
+      rImg.data[idx] = rImg.data[idx + 1] = rImg.data[idx + 2] = rh;
+      rImg.data[idx + 3] = 255;
+    }
+  }
+  aCtx.putImageData(aImg, 0, 0);
+  bCtx.putImageData(bImg, 0, 0);
+  rCtx.putImageData(rImg, 0, 0);
+
+  // Characteristic tiny irregular horizontal travertine pores/pits
+  const rng = mulberry32(seed + 101);
+  const pitCount = Math.round((w * h) / 980);
+  for (let i = 0; i < pitCount; i++) {
+    const px = rng() * w;
+    const py = rng() * h;
+    const pw = (1.6 + rng() * (horizontalBand ? 11 : 6.5)) * (w / 1024);
+    const ph = (0.7 + rng() * 2.1) * (w / 1024);
+    const ang = horizontalBand ? (rng() - 0.5) * 0.12 : (rng() - 0.5) * 0.35;
+    const alpha = 0.26 + rng() * 0.44;
+
+    aCtx.save();
+    aCtx.translate(px, py); aCtx.rotate(ang);
+    aCtx.fillStyle = `rgba(154, 134, 108, ${alpha})`;
+    aCtx.beginPath(); aCtx.ellipse(0, 0, pw, ph, 0, 0, Math.PI * 2); aCtx.fill();
+    aCtx.fillStyle = `rgba(122, 104, 82, ${alpha * 0.55})`;
+    aCtx.beginPath(); aCtx.ellipse(0, 0, pw * 0.65, ph * 0.62, 0, 0, Math.PI * 2); aCtx.fill();
+    aCtx.restore();
+
+    bCtx.save();
+    bCtx.translate(px, py); bCtx.rotate(ang);
+    bCtx.fillStyle = `rgba(38, 38, 38, ${Math.min(0.9, alpha * 1.4)})`;
+    bCtx.beginPath(); bCtx.ellipse(0, 0, pw, ph, 0, 0, Math.PI * 2); bCtx.fill();
+    bCtx.restore();
+
+    rCtx.save();
+    rCtx.translate(px, py); rCtx.rotate(ang);
+    rCtx.fillStyle = `rgba(246, 246, 246, ${Math.min(0.95, alpha * 1.5)})`;
+    rCtx.beginPath(); rCtx.ellipse(0, 0, pw, ph, 0, 0, Math.PI * 2); rCtx.fill();
+    rCtx.restore();
+  }
+
+  return {
+    map: finalizeTex(cAlb, true),
+    bumpMap: finalizeTex(cBmp, false),
+    roughnessMap: finalizeTex(cRgh, false),
+  };
+}
+
+function makeContactAOTex(innerAlpha = 0.46, amberTint = false) {
+  const c = document.createElement('canvas'); c.width = 512; c.height = 512;
+  const ctx = c.getContext('2d');
+  const g = ctx.createRadialGradient(256, 256, 18, 256, 256, 248);
+  if (amberTint) {
+    // Subtle warm glass-refraction caustic ring beside the jar shadow!
+    g.addColorStop(0.0, `rgba(60, 38, 18, ${innerAlpha})`);
+    g.addColorStop(0.46, `rgba(74, 48, 24, ${innerAlpha * 0.68})`);
+    g.addColorStop(0.62, `rgba(176, 118, 52, ${innerAlpha * 0.28})`);
+    g.addColorStop(0.80, `rgba(88, 66, 40, ${innerAlpha * 0.14})`);
+    g.addColorStop(1.0, 'rgba(60, 42, 24, 0.0)');
+  } else {
+    g.addColorStop(0.0, `rgba(52, 38, 24, ${innerAlpha})`);
+    g.addColorStop(0.55, `rgba(62, 46, 30, ${innerAlpha * 0.52})`);
+    g.addColorStop(1.0, 'rgba(62, 46, 30, 0.0)');
+  }
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 512, 512);
+  return finalizeTex(c, true, 1, 1, true);
+}
+
+const contactAOTex = makeContactAOTex(0.52, true);
+const plinthAOTex = makeContactAOTex(0.30, false);
+
+// Floor shadow catcher
+const floorMat = new THREE.ShadowMaterial({ color: 0x3b2a17, opacity: MODE === 'exploded' ? 0.085 : 0.13 });
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(36, 36), floorMat);
+floor.rotation.x = -Math.PI / 2;
+floor.position.y = MODE === 'exploded' ? -0.62 : -0.22;
+floor.receiveShadow = true;
+scene.add(floor);
+
+function buildTravertinePlinth(radius, height, yTop) {
+  const grp = new THREE.Group();
+  const sideMaps = makeTravertineMaps(1024, 256, 311, true);
+  const topMaps = makeTravertineMaps(1024, 1024, 379, false);
+
+  const bev = Math.min(0.028, height * 0.16);
+  const sidePts = [
+    new THREE.Vector2(radius * 0.99, yTop - height),
+    new THREE.Vector2(radius, yTop - height + bev * 0.45),
+    new THREE.Vector2(radius, yTop - bev),
+    new THREE.Vector2(radius - bev * 0.72, yTop - bev * 0.22),
+    new THREE.Vector2(radius - bev * 1.45, yTop),
+  ];
+  const sideGeo = new THREE.LatheGeometry(sidePts, 112);
+  const sideMat = new THREE.MeshStandardMaterial({
+    map: sideMaps.map,
+    bumpMap: sideMaps.bumpMap,
+    bumpScale: 0.018,
+    roughnessMap: sideMaps.roughnessMap,
+    roughness: 0.84,
+    metalness: 0.0,
+    envMapIntensity: 0.38,
+  });
+  const sideMesh = new THREE.Mesh(sideGeo, sideMat);
+  sideMesh.receiveShadow = true;
+  sideMesh.castShadow = true;
+  grp.add(sideMesh);
+
+  const topDisc = new THREE.Mesh(
+    new THREE.CircleGeometry(radius - bev * 1.42, 112),
+    new THREE.MeshStandardMaterial({
+      map: topMaps.map,
+      bumpMap: topMaps.bumpMap,
+      bumpScale: 0.012,
+      roughnessMap: topMaps.roughnessMap,
+      roughness: 0.72,
+      metalness: 0.0,
+      envMapIntensity: 0.45,
+    })
+  );
+  topDisc.rotation.x = -Math.PI / 2;
+  topDisc.position.y = yTop;
+  topDisc.receiveShadow = true;
+  grp.add(topDisc);
+
+  // Soft grounded AO under the plinth itself
+  const pAO = new THREE.Mesh(
+    new THREE.PlaneGeometry(radius * 2.55, radius * 2.55),
+    new THREE.MeshBasicMaterial({ map: plinthAOTex, transparent: true, depthWrite: false, opacity: 0.72 })
+  );
+  pAO.rotation.x = -Math.PI / 2;
+  pAO.position.y = yTop - height + 0.003;
+  grp.add(pAO);
+
+  // Soft subtle light-side rim bevel line via slight top shadow-receiving floor pad
+  const floorBelow = new THREE.Mesh(new THREE.PlaneGeometry(32, 32), floorMat);
+  floorBelow.rotation.x = -Math.PI / 2;
+  floorBelow.position.y = yTop - height;
+  floorBelow.receiveShadow = true;
+  grp.add(floorBelow);
+
+  return grp;
+}
+
+if (MODE === 'turntable' || MODE === 'launch_hero') {
+  const yTop = MODE === 'launch_hero' ? -0.15 : 0.0;
+  floor.visible = false;
+  scene.add(buildTravertinePlinth(1.18, 0.22, yTop));
+} else if (MODE === 'lineup') {
+  floor.visible = false;
+  scene.add(buildTravertinePlinth(3.55, 0.24, 0.0));
+} else if (MODE === 'exploded') {
+  // Architectural low travertine stone base well underneath the floating exploded stack!
+  floor.visible = false;
+  scene.add(buildTravertinePlinth(1.64, 0.20, -0.62));
+}
+
+function makeJarAO(x, y, z, scale = 1.0, opacity = 0.78) {
+  const m = new THREE.Mesh(
+    new THREE.PlaneGeometry(1.92 * scale, 1.92 * scale),
+    new THREE.MeshBasicMaterial({ map: contactAOTex, transparent: true, depthWrite: false, opacity })
+  );
+  m.rotation.x = -Math.PI / 2;
+  m.position.set(x, y + 0.004, z);
+  return m;
+}
+
+// ============================================================
+// 5. HIGH-RES 2048x1024 PEANUT BUTTER TEXTURES (Albedo + Bump + Rough)
+// ============================================================
+function makePBVariantMaps(variant) {
+  // Side wrap texture (2048x1024 for tack-sharp realism at 4K upscale!)
+  const Wp = 2048, Hp = 1024;
+  const cAlb = document.createElement('canvas'); cAlb.width = Wp; cAlb.height = Hp;
+  const cBmp = document.createElement('canvas'); cBmp.width = Wp; cBmp.height = Hp;
+  const cRgh = document.createElement('canvas'); cRgh.width = Wp; cRgh.height = Hp;
+  const aCtx = cAlb.getContext('2d');
+  const bCtx = cBmp.getContext('2d');
+  const rCtx = cRgh.getContext('2d');
+
+  const aImg = aCtx.createImageData(Wp, Hp);
+  const bImg = bCtx.createImageData(Wp, Hp);
+  const rImg = rCtx.createImageData(Wp, Hp);
+
+  const seed = variant === 'dark' ? 901 : (variant === 'jaggery' ? 709 : 503);
+  const nLow = makePeriodicNoise(6, seed);
+  const nMid = makePeriodicNoise(16, seed + 17);
+  const nHi  = makePeriodicNoise(44, seed + 37);
+  const nMic = makePeriodicNoise(96, seed + 59);
+
+  let baseRGB, richRGB, lightRGB, rBase, rRange;
+  if (variant === 'dark') {
+    baseRGB  = hexToRgb('#30160b');
+    richRGB  = hexToRgb('#180a04');
+    lightRGB = hexToRgb('#4f2916');
+    rBase = 88; rRange = 48;
+  } else if (variant === 'jaggery') {
+    baseRGB  = hexToRgb('#9d5816');
+    richRGB  = hexToRgb('#542707');
+    lightRGB = hexToRgb('#d1923a');
+    rBase = 74; rRange = 46;
+  } else {
+    baseRGB  = hexToRgb('#9f5a20');
+    richRGB  = hexToRgb('#7a3f13');
+    lightRGB = hexToRgb('#c27831');
+    rBase = 88; rRange = 38;
+  }
+
+  for (let y = 0; y < Hp; y++) {
+    const v = y / Hp;
+    // Slight natural darkening near glass shoulder meniscus & heavy bottom rim
+    const edgeShade = 1.0 - Math.pow(Math.abs(v - 0.50) * 2.0, 4.5) * 0.14;
+    const topMeniscus = v < 0.08 ? lerp(0.84, 1.0, v / 0.08) : 1.0;
+    for (let x = 0; x < Wp; x++) {
+      const u = x / Wp;
+      const w1 = nLow(u, v) * 0.65 + nMid(u, v) * 0.35;
+      const w2 = nHi(u, v) * 0.6 + nMic(u, v) * 0.4;
+
+      // Natural swirling horizontal extrusion layers inside glass jar
+      const swirlArg = v * 4.5 + Math.sin(u * Math.PI * 2 * 2) * 0.24 + (w1 - 0.5) * 1.6;
+      const wave = Math.sin(swirlArg * Math.PI) * 0.5 + 0.5;
+      let R, G, B, bump, rgh;
+
+      if (variant === 'jaggery') {
+        // Organic marbled caramel / jaggery veins using multi-octave domain warp!
+        const warpA = (nLow(u, v) - 0.5) * 1.45 + (nMid(u * 2, v) - 0.5) * 0.55;
+        const warpB = (nLow(u + 0.37, v + 0.21) - 0.5) * 1.15;
+        const rib = Math.sin((u * 3.0 + v * 2.2 + warpA) * Math.PI * 2);
+        const rib2 = Math.sin((u * 2.0 - v * 3.6 + warpB) * Math.PI * 2);
+        const darkRibbon = Math.pow(clamp01(rib * 0.55 + rib2 * 0.25 + 0.35), 2.8);
+        const honeyRibbon = Math.pow(clamp01(-rib * 0.52 + rib2 * 0.22 + 0.36), 2.6);
+        R = lerp(baseRGB[0], richRGB[0], darkRibbon * 0.85);
+        G = lerp(baseRGB[1], richRGB[1], darkRibbon * 0.85);
+        B = lerp(baseRGB[2], richRGB[2], darkRibbon * 0.85);
+        R = lerp(R, lightRGB[0], honeyRibbon * 0.72);
+        G = lerp(G, lightRGB[1], honeyRibbon * 0.72);
+        B = lerp(B, lightRGB[2], honeyRibbon * 0.72);
+        R += (w2 - 0.5) * 16; G += (w2 - 0.5) * 12; B += (w2 - 0.5) * 8;
+        bump = 128 + (wave - 0.5) * 28 + (w2 - 0.5) * 24 + (darkRibbon - honeyRibbon) * 24;
+        rgh = rBase + (w1 - 0.5) * rRange - honeyRibbon * 26 + (w2 - 0.5) * 18;
+      } else if (variant === 'dark') {
+        // Deep rich cocoa-peanut paste with glossy swirled folds
+        const darkFold = Math.pow(wave, 1.8) * 0.65;
+        R = lerp(baseRGB[0], richRGB[0], darkFold) + (w2 - 0.5) * 16;
+        G = lerp(baseRGB[1], richRGB[1], darkFold) + (w2 - 0.5) * 12;
+        B = lerp(baseRGB[2], richRGB[2], darkFold) + (w2 - 0.5) * 9;
+        const hiSwirl = Math.pow(clamp01(1 - wave), 2.6) * 0.42;
+        R = lerp(R, lightRGB[0], hiSwirl);
+        G = lerp(G, lightRGB[1], hiSwirl);
+        B = lerp(B, lightRGB[2], hiSwirl);
+        bump = 128 + (wave - 0.5) * 44 + (w2 - 0.5) * 36;
+        rgh = rBase + (w1 - 0.5) * rRange + (w2 - 0.5) * 22;
+      } else {
+        // Classic Creamy: silky golden roasted peanut swirl with delicate sheen streaks
+        const mix = wave * 0.42 + (w1 - 0.5) * 0.55;
+        R = lerp(richRGB[0], lightRGB[0], clamp01(0.45 + mix * 0.62)) + (w2 - 0.5) * 13;
+        G = lerp(richRGB[1], lightRGB[1], clamp01(0.45 + mix * 0.62)) + (w2 - 0.5) * 10;
+        B = lerp(richRGB[2], lightRGB[2], clamp01(0.45 + mix * 0.62)) + (w2 - 0.5) * 7;
+        // Subtle natural peanut oil gloss streaks pressed against glass
+        const oilStreak = Math.pow(clamp01(nMid(u * 2, v * 0.65) - 0.58) * 2.4, 2.0);
+        R += oilStreak * 10; G += oilStreak * 7; B += oilStreak * 3;
+        bump = 128 + (wave - 0.5) * 18 + (w2 - 0.5) * 16;
+        rgh = rBase + (w1 - 0.5) * rRange - oilStreak * 34 + (w2 - 0.5) * 14;
+      }
+
+      const shade = edgeShade * topMeniscus;
+      const idx = (y * Wp + x) * 4;
+      aImg.data[idx] = clamp255(R * shade);
+      aImg.data[idx + 1] = clamp255(G * shade);
+      aImg.data[idx + 2] = clamp255(B * shade);
+      aImg.data[idx + 3] = 255;
+      bImg.data[idx] = bImg.data[idx + 1] = bImg.data[idx + 2] = clamp255(bump);
+      bImg.data[idx + 3] = 255;
+      rImg.data[idx] = rImg.data[idx + 1] = rImg.data[idx + 2] = clamp255(rgh);
+      rImg.data[idx + 3] = 255;
+    }
+  }
+  aCtx.putImageData(aImg, 0, 0);
+  bCtx.putImageData(bImg, 0, 0);
+  rCtx.putImageData(rImg, 0, 0);
+
+  const rng = mulberry32(seed + 313);
+
+  // Subtle realistic roasted peanut skin specks & tiny air-pocket dimples against glass
+  const speckCount = variant === 'dark' ? 4200 : (variant === 'jaggery' ? 2800 : 2800);
+  for (let i = 0; i < speckCount; i++) {
+    const sx = rng() * Wp;
+    const sy = rng() * Hp;
+    const sr = 0.7 + rng() * (variant === 'jaggery' ? 1.5 : 1.9);
+    if (variant === 'jaggery' && rng() < 0.28) {
+      // Subtle caramelized amber jaggery micro-fleck (no distracting white polka dots!)
+      aCtx.fillStyle = `rgba(196, 126, 44, ${0.18 + rng() * 0.20})`;
+      rCtx.fillStyle = 'rgba(64,64,64,0.45)';
+      rCtx.beginPath(); rCtx.arc(sx, sy, sr, 0, Math.PI * 2); rCtx.fill();
+    } else {
+      aCtx.fillStyle = `rgba(${variant === 'dark' ? '26,12,6' : '94,52,20'}, ${0.20 + rng() * 0.36})`;
+    }
+    aCtx.beginPath(); aCtx.arc(sx, sy, sr, 0, Math.PI * 2); aCtx.fill();
+  }
+
+  // Tiny trapped micro-air-bubbles near glass contact (signature real peanut butter jar detail!)
+  const bubCount = variant === 'classic' ? 68 : 42;
+  for (let i = 0; i < bubCount; i++) {
+    const bx = rng() * Wp;
+    const by = (0.08 + rng() * 0.84) * Hp;
+    const br = 2.6 + rng() * 4.8;
+    aCtx.fillStyle = variant === 'dark' ? 'rgba(18, 8, 4, 0.46)' : 'rgba(98, 52, 16, 0.30)';
+    aCtx.beginPath(); aCtx.ellipse(bx, by, br * 1.15, br * 0.90, rng() * Math.PI, 0, Math.PI * 2); aCtx.fill();
+    bCtx.fillStyle = 'rgba(55, 55, 55, 0.65)';
+    bCtx.beginPath(); bCtx.ellipse(bx, by, br * 1.15, br * 0.90, rng() * Math.PI, 0, Math.PI * 2); bCtx.fill();
+    rCtx.fillStyle = 'rgba(48, 48, 48, 0.55)';
+    rCtx.beginPath(); rCtx.ellipse(bx, by, br * 1.15, br * 0.90, rng() * Math.PI, 0, Math.PI * 2); rCtx.fill();
+  }
+
+  // DARK CRUNCH: Dense angular roasted peanut nibs + dark chocolate chunks baked into Albedo + STRONG Bump + Rough!
+  if (variant === 'dark') {
+    const chunkCount = 1150;
+    for (let i = 0; i < chunkCount; i++) {
+      const cx = rng() * Wp;
+      const cy = (0.03 + rng() * 0.94) * Hp;
+      const size = 5 + Math.pow(rng(), 1.65) * 16;
+      const isPeanut = rng() < 0.72;
+      const sides = 5 + Math.floor(rng() * 3);
+      const pts = [];
+      const baseRot = rng() * Math.PI * 2;
+      for (let s = 0; s < sides; s++) {
+        const ang = baseRot + (s / sides) * Math.PI * 2 + (rng() - 0.5) * 0.35;
+        const rad = size * (0.62 + rng() * 0.44) * (s % 2 === 0 ? 1.14 : 0.88);
+        pts.push([Math.cos(ang) * rad, Math.sin(ang) * rad * 0.86]);
+      }
+
+      // Dark recessed halo around chunk inside cocoa matrix
+      function tracePoly(ctx, ox = 0, oy = 0, scale = 1.0) {
+        ctx.beginPath();
+        ctx.moveTo(cx + ox + pts[0][0] * scale, cy + oy + pts[0][1] * scale);
+        for (let k = 1; k < pts.length; k++) ctx.lineTo(cx + ox + pts[k][0] * scale, cy + oy + pts[k][1] * scale);
+        ctx.closePath();
+      }
+      aCtx.fillStyle = 'rgba(14, 6, 3, 0.58)';
+      tracePoly(aCtx, 1.5, 2, 1.14); aCtx.fill();
+
+      if (isPeanut) {
+        const tone = rng();
+        aCtx.fillStyle = tone < 0.32 ? '#be894e' : (tone < 0.72 ? '#9e6935' : '#7c4c22');
+      } else {
+        aCtx.fillStyle = rng() < 0.5 ? '#1c0c06' : '#2d140a';
+      }
+      tracePoly(aCtx, 0, 0, 1.0); aCtx.fill();
+
+      // Roasted facet highlight on chunk
+      aCtx.fillStyle = isPeanut ? 'rgba(246, 212, 162, 0.20)' : 'rgba(115, 72, 48, 0.18)';
+      tracePoly(aCtx, -size * 0.14, -size * 0.16, 0.56); aCtx.fill();
+
+      // Strong crisp relief bump
+      bCtx.fillStyle = 'rgba(18, 18, 18, 0.72)';
+      tracePoly(bCtx, 2, 2, 1.16); bCtx.fill();
+      bCtx.fillStyle = isPeanut ? 'rgba(246, 246, 246, 0.94)' : 'rgba(218, 218, 218, 0.90)';
+      tracePoly(bCtx, 0, 0, 1.0); bCtx.fill();
+
+      // Matte roasted peanut nibs vs slightly glossy cacao nibs
+      rCtx.fillStyle = isPeanut ? 'rgba(205, 205, 205, 0.90)' : 'rgba(72, 72, 72, 0.85)';
+      tracePoly(rCtx, 0, 0, 1.0); rCtx.fill();
+    }
+  }
+
+  return {
+    map: finalizeTex(cAlb, true, 1, 1, false),
+    bumpMap: finalizeTex(cBmp, false, 1, 1, false),
+    roughnessMap: finalizeTex(cRgh, false, 1, 1, false),
+  };
+}
+
+// Rich concentric spoon-swirl PB top disc maps (1024x1024)
+function makePBTopMaps(variant) {
+  const S = 1024;
+  const cAlb = document.createElement('canvas'); cAlb.width = S; cAlb.height = S;
+  const cBmp = document.createElement('canvas'); cBmp.width = S; cBmp.height = S;
+  const cRgh = document.createElement('canvas'); cRgh.width = S; cRgh.height = S;
+  const aCtx = cAlb.getContext('2d');
+  const bCtx = cBmp.getContext('2d');
+  const rCtx = cRgh.getContext('2d');
+  const aImg = aCtx.createImageData(S, S);
+  const bImg = bCtx.createImageData(S, S);
+  const rImg = rCtx.createImageData(S, S);
+
+  const seed = variant === 'dark' ? 911 : (variant === 'jaggery' ? 719 : 521);
+  const n1 = makePeriodicNoise(12, seed);
+
+  const base = variant === 'dark' ? hexToRgb('#30160b') : (variant === 'jaggery' ? hexToRgb('#9f5916') : hexToRgb('#a45c20'));
+  const peak = variant === 'dark' ? hexToRgb('#562d18') : (variant === 'jaggery' ? hexToRgb('#d4953d') : hexToRgb('#ca8036'));
+  const trough = variant === 'dark' ? hexToRgb('#160803') : (variant === 'jaggery' ? hexToRgb('#542608') : hexToRgb('#6c3710'));
+
+  for (let y = 0; y < S; y++) {
+    const dy = (y - S / 2) / (S / 2);
+    for (let x = 0; x < S; x++) {
+      const dx = (x - S / 2) / (S / 2);
+      const r = Math.sqrt(dx * dx + dy * dy);
+      const ang = Math.atan2(dy, dx);
+      const noise = n1(x / S, y / S);
+      // Authentic spiral spoon-swirl wave radiating from center!
+      const spiral = Math.sin(r * 21.0 - ang * 2.0 + (noise - 0.5) * 1.4) * 0.5 + 0.5;
+      const ridge = Math.pow(spiral, 1.5);
+      const edgeAO = clamp01(1.0 - Math.pow(Math.max(0, r - 0.72) / 0.28, 2.0) * 0.35);
+
+      let R = lerp(trough[0], peak[0], ridge * 0.85 + 0.08);
+      let G = lerp(trough[1], peak[1], ridge * 0.85 + 0.08);
+      let B = lerp(trough[2], peak[2], ridge * 0.85 + 0.08);
+      if (variant === 'jaggery') {
+        const rib = Math.pow(Math.sin(r * 14.0 + ang * 3.0 + noise * 2.2) * 0.5 + 0.5, 2.4);
+        R = lerp(R, 108, rib * 0.52); G = lerp(G, 52, rib * 0.52); B = lerp(B, 14, rib * 0.52);
+      }
+      R = lerp(base[0], R, 0.75) * edgeAO;
+      G = lerp(base[1], G, 0.75) * edgeAO;
+      B = lerp(base[2], B, 0.75) * edgeAO;
+
+      const idx = (y * S + x) * 4;
+      aImg.data[idx] = clamp255(R);
+      aImg.data[idx + 1] = clamp255(G);
+      aImg.data[idx + 2] = clamp255(B);
+      aImg.data[idx + 3] = 255;
+
+      const bh = clamp255(52 + ridge * 190);
+      bImg.data[idx] = bImg.data[idx + 1] = bImg.data[idx + 2] = bh;
+      bImg.data[idx + 3] = 255;
+
+      const rh = clamp255(56 + (1 - ridge) * 58 + (noise - 0.5) * 20);
+      rImg.data[idx] = rImg.data[idx + 1] = rImg.data[idx + 2] = rh;
+      rImg.data[idx + 3] = 255;
+    }
+  }
+  aCtx.putImageData(aImg, 0, 0);
+  bCtx.putImageData(bImg, 0, 0);
+  rCtx.putImageData(rImg, 0, 0);
+
+  if (variant === 'dark') {
+    const rng = mulberry32(seed + 44);
+    for (let i = 0; i < 140; i++) {
+      const a = i * 2.39996 + rng() * 0.25;
+      const rr = Math.sqrt(i / 140) * 455;
+      const px = S / 2 + Math.cos(a) * rr;
+      const py = S / 2 + Math.sin(a) * rr;
+      const rw = 8 + rng() * 16;
+      const rh = 6 + rng() * 11;
+      const isP = rng() < 0.72;
+      aCtx.save(); aCtx.translate(px, py); aCtx.rotate(a);
+      aCtx.fillStyle = isP ? (rng() < 0.5 ? '#deb274' : '#b77f45') : '#24120a';
+      aCtx.beginPath(); aCtx.ellipse(0, 0, rw, rh, 0, 0, Math.PI * 2); aCtx.fill();
+      aCtx.restore();
+      bCtx.save(); bCtx.translate(px, py); bCtx.rotate(a);
+      bCtx.fillStyle = 'rgba(255,255,255,0.9)';
+      bCtx.beginPath(); bCtx.ellipse(0, 0, rw, rh, 0, 0, Math.PI * 2); bCtx.fill();
+      bCtx.restore();
+    }
+  }
+  return {
+    map: finalizeTex(cAlb, true, 1, 1, true),
+    bumpMap: finalizeTex(cBmp, false, 1, 1, true),
+    roughnessMap: finalizeTex(cRgh, false, 1, 1, true),
+  };
+}
+
+// ============================================================
+// 6. LID, FOIL SEAL, AND COTTON PAPER TEXTURES
+// ============================================================
+function makeLidTopMaps() {
+  const S = 1024;
+  const cAlb = document.createElement('canvas'); cAlb.width = S; cAlb.height = S;
+  const cBmp = document.createElement('canvas'); cBmp.width = S; cBmp.height = S;
+  const cMet = document.createElement('canvas'); cMet.width = S; cMet.height = S;
+  const cRgh = document.createElement('canvas'); cRgh.width = S; cRgh.height = S;
+  const aCtx = cAlb.getContext('2d');
+  const bCtx = cBmp.getContext('2d');
+  const mCtx = cMet.getContext('2d');
+  const rCtx = cRgh.getContext('2d');
+
+  // Deep signature powder-coated botanical forest green (#1f3a2a -> ACES renders rich #2f4a3a!)
+  const rg = aCtx.createRadialGradient(440, 420, 40, 512, 512, 540);
+  rg.addColorStop(0.0, '#294935');
+  rg.addColorStop(0.65, '#1e3828');
+  rg.addColorStop(1.0, '#16291e');
+  aCtx.fillStyle = rg; aCtx.fillRect(0, 0, S, S);
+  bCtx.fillStyle = '#808080'; bCtx.fillRect(0, 0, S, S);
+  mCtx.fillStyle = '#4c4c4c'; mCtx.fillRect(0, 0, S, S); // metalness ~0.30
+  rCtx.fillStyle = '#6c6c6c'; rCtx.fillRect(0, 0, S, S); // roughness ~0.42
+
+  // Fine powder-coat anodized micro-grain
+  const rng = mulberry32(1999);
+  for (let i = 0; i < 14000; i++) {
+    const x = rng() * S, y = rng() * S;
+    const lite = i % 2 === 0;
+    aCtx.fillStyle = lite ? 'rgba(255,255,255,0.03)' : 'rgba(0,0,0,0.035)';
+    aCtx.fillRect(x, y, 2.2, 2.2);
+    bCtx.fillStyle = lite ? 'rgba(170,170,170,0.35)' : 'rgba(92,92,92,0.35)';
+    bCtx.fillRect(x, y, 2.2, 2.2);
+    rCtx.fillStyle = lite ? 'rgba(138,138,138,0.22)' : 'rgba(84,84,84,0.22)';
+    rCtx.fillRect(x, y, 2.2, 2.2);
+  }
+
+  // Brushed metallic gold concentric border rings
+  for (const [ctx, col, w] of [
+    [aCtx, '#d6ad67', 8], [bCtx, '#d8d8d8', 10], [mCtx, '#dcdcdc', 10], [rCtx, '#3e3e3e', 10]
+  ]) {
+    ctx.strokeStyle = col; ctx.lineWidth = w;
+    ctx.beginPath(); ctx.arc(512, 512, 412, 0, Math.PI * 2); ctx.stroke();
+    ctx.lineWidth = Math.max(2, w * 0.35);
+    ctx.beginPath(); ctx.arc(512, 512, 384, 0, Math.PI * 2); ctx.stroke();
+  }
+
+  // Botanical crest mark above wordmark
+  function drawCrest(ctx, col) {
+    ctx.save(); ctx.translate(512, 398); ctx.scale(1.65, 1.65); ctx.fillStyle = col; ctx.strokeStyle = col;
+    ctx.lineWidth = 3.2; ctx.beginPath(); ctx.moveTo(0, -24); ctx.lineTo(0, 22); ctx.stroke();
+    for (const s of [-1, 1]) {
+      ctx.beginPath();
+      ctx.moveTo(0, 12); ctx.lineTo(s * 18, 4); ctx.lineTo(s * 28, -10);
+      ctx.lineTo(s * 19, -18); ctx.lineTo(s * 7, -8); ctx.lineTo(0, 2);
+      ctx.closePath(); ctx.fill();
+    }
+    ctx.beginPath(); ctx.arc(0, -27, 4.5, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+  drawCrest(aCtx, '#e5c484');
+  drawCrest(bCtx, '#e6e6e6');
+  drawCrest(mCtx, '#d8d8d8');
+  drawCrest(rCtx, '#383838');
+
+  // Crisp embossed NUTTORA wordmark + subtitle
+  for (const [ctx, mainCol, subCol] of [
+    [aCtx, '#f4e6cb', '#d8ae68'],
+    [bCtx, '#ededed', '#d8d8d8'],
+    [mCtx, '#b8b8b8', '#dcdcdc'],
+    [rCtx, '#424242', '#3a3a3a'],
+  ]) {
+    ctx.fillStyle = mainCol;
+    ctx.font = '600 84px Fraunces, Georgia, serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('N U T T O R A', 512, 514);
+    ctx.fillStyle = subCol;
+    ctx.font = '600 28px Inter, sans-serif';
+    ctx.fillText('SMALL-BATCH  •  350 g', 512, 602);
+  }
+
+  return {
+    map: finalizeTex(cAlb, true, 1, 1, true),
+    bumpMap: finalizeTex(cBmp, false, 1, 1, true),
+    metalnessMap: finalizeTex(cMet, false, 1, 1, true),
+    roughnessMap: finalizeTex(cRgh, false, 1, 1, true),
+  };
+}
+
+function makeLidSkirtMaps() {
+  const w = 1024, h = 256;
+  const cBmp = document.createElement('canvas'); cBmp.width = w; cBmp.height = h;
+  const cRgh = document.createElement('canvas'); cRgh.width = w; cRgh.height = h;
+  const bCtx = cBmp.getContext('2d'); const rCtx = cRgh.getContext('2d');
+  bCtx.fillStyle = '#808080'; bCtx.fillRect(0, 0, w, h);
+  rCtx.fillStyle = '#666666'; rCtx.fillRect(0, 0, w, h);
+  const rng = mulberry32(2041);
+  for (let i = 0; i < 12000; i++) {
+    const x = rng() * w, y = rng() * h;
+    const v = rng() < 0.5 ? 168 : 94;
+    bCtx.fillStyle = `rgba(${v},${v},${v},0.35)`;
+    bCtx.fillRect(x, y, 2, 2);
+    const rv = rng() < 0.5 ? 128 : 82;
+    rCtx.fillStyle = `rgba(${rv},${rv},${rv},0.28)`;
+    rCtx.fillRect(x, y, 2.5, 2.5);
+  }
+  return { bumpMap: finalizeTex(cBmp, false), roughnessMap: finalizeTex(cRgh, false) };
+}
+
+function makeSealMaps() {
+  const S = 1024;
+  const cAlb = document.createElement('canvas'); cAlb.width = S; cAlb.height = S;
+  const cBmp = document.createElement('canvas'); cBmp.width = S; cBmp.height = S;
+  const cRgh = document.createElement('canvas'); cRgh.width = S; cRgh.height = S;
+  const aCtx = cAlb.getContext('2d');
+  const bCtx = cBmp.getContext('2d');
+  const rCtx = cRgh.getContext('2d');
+
+  // Metallic champagne-silver laminated foil sheen gradient
+  const fg = aCtx.createLinearGradient(120, 120, 920, 920);
+  fg.addColorStop(0.0, '#dfd1b6');
+  fg.addColorStop(0.28, '#f8f2e4');
+  fg.addColorStop(0.52, '#eadec6');
+  fg.addColorStop(0.76, '#fcf7ec');
+  fg.addColorStop(1.0, '#cdbba0');
+  aCtx.fillStyle = fg; aCtx.fillRect(0, 0, S, S);
+
+  bCtx.fillStyle = '#808080'; bCtx.fillRect(0, 0, S, S);
+  rCtx.fillStyle = '#5c5c5c'; rCtx.fillRect(0, 0, S, S);
+
+  // Subtle brushed radial foil lines + micro-emboss crinkles
+  const rng = mulberry32(4177);
+  for (let i = 0; i < 420; i++) {
+    const a = rng() * Math.PI * 2;
+    const r0 = 20 + rng() * 140;
+    const r1 = 360 + rng() * 150;
+    const l = rng() < 0.5;
+    aCtx.strokeStyle = l ? 'rgba(255,255,255,0.08)' : 'rgba(130,110,80,0.06)';
+    aCtx.lineWidth = 1.5 + rng() * 2.0;
+    aCtx.beginPath();
+    aCtx.moveTo(512 + Math.cos(a) * r0, 512 + Math.sin(a) * r0);
+    aCtx.lineTo(512 + Math.cos(a) * r1, 512 + Math.sin(a) * r1);
+    aCtx.stroke();
+
+    bCtx.strokeStyle = l ? 'rgba(170,170,170,0.22)' : 'rgba(92,92,92,0.22)';
+    bCtx.lineWidth = 2.0;
+    bCtx.beginPath();
+    bCtx.moveTo(512 + Math.cos(a) * r0, 512 + Math.sin(a) * r0);
+    bCtx.lineTo(512 + Math.cos(a) * r1, 512 + Math.sin(a) * r1);
+    bCtx.stroke();
+  }
+
+  // Embossed perimeter crimping ring around foil edge!
+  for (let i = 0; i < 96; i++) {
+    const a = (i / 96) * Math.PI * 2;
+    bCtx.strokeStyle = 'rgba(220,220,220,0.75)';
+    bCtx.lineWidth = 5;
+    bCtx.beginPath();
+    bCtx.moveTo(512 + Math.cos(a) * 442, 512 + Math.sin(a) * 442);
+    bCtx.lineTo(512 + Math.cos(a) * 488, 512 + Math.sin(a) * 488);
+    bCtx.stroke();
+    aCtx.strokeStyle = 'rgba(155,134,102,0.35)';
+    aCtx.lineWidth = 3;
+    aCtx.beginPath();
+    aCtx.moveTo(512 + Math.cos(a) * 442, 512 + Math.sin(a) * 442);
+    aCtx.lineTo(512 + Math.cos(a) * 488, 512 + Math.sin(a) * 488);
+    aCtx.stroke();
+  }
+
+  // Printed forest-green seal graphics (rotated -90 deg so text reads horizontally upright facing +Z!)
+  aCtx.strokeStyle = '#1f3728'; aCtx.lineWidth = 12;
+  aCtx.beginPath(); aCtx.arc(512, 512, 412, 0, Math.PI * 2); aCtx.stroke();
+  aCtx.strokeStyle = 'rgba(176, 98, 28, 0.88)'; aCtx.lineWidth = 5;
+  aCtx.beginPath(); aCtx.arc(512, 512, 382, 0, Math.PI * 2); aCtx.stroke();
+
+  function drawSealText(ctx, colMain, colSub) {
+    ctx.save();
+    ctx.translate(512, 512);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillStyle = colMain;
+    ctx.font = '600 72px Inter, sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('SEALED FOR', 0, -68);
+    ctx.fillText('FRESHNESS', 0, 14);
+    ctx.fillStyle = colSub;
+    ctx.font = '600 38px Inter, sans-serif';
+    ctx.fillText('PEEL HERE  →', 0, 118);
+    ctx.restore();
+  }
+  drawSealText(aCtx, '#1c3325', '#a85a18');
+
+  // Subtle printed ink raised roughness
+  drawSealText(rCtx, '#b4b4b4', '#a8a8a8');
+
+  return {
+    map: finalizeTex(cAlb, true, 1, 1, true),
+    bumpMap: finalizeTex(cBmp, false, 1, 1, true),
+    roughnessMap: finalizeTex(cRgh, false, 1, 1, true),
+  };
+}
+
+function makeCottonPaperMaps() {
+  const S = 512;
+  const cBmp = document.createElement('canvas'); cBmp.width = S; cBmp.height = S;
+  const cBack = document.createElement('canvas'); cBack.width = S; cBack.height = S;
+  const bCtx = cBmp.getContext('2d');
+  const kCtx = cBack.getContext('2d');
+  const n1 = makePeriodicNoise(16, 613);
+  const n2 = makePeriodicNoise(64, 631);
+  const bImg = bCtx.createImageData(S, S);
+  const kImg = kCtx.createImageData(S, S);
+
+  for (let y = 0; y < S; y++) {
+    // Classic laid cotton-paper horizontal wire lines!
+    const laid = Math.sin((y / 6.0) * Math.PI * 2) * 14;
+    for (let x = 0; x < S; x++) {
+      const f = n1(x / S, y / S) * 0.45 + n2(x / S, y / S) * 0.55;
+      const bh = clamp255(128 + laid + (f - 0.5) * 68);
+      const idx = (y * S + x) * 4;
+      bImg.data[idx] = bImg.data[idx + 1] = bImg.data[idx + 2] = bh;
+      bImg.data[idx + 3] = 255;
+
+      // Warm unprinted matte cotton paper backing color for inner side of label!
+      kImg.data[idx] = clamp255(234 + (f - 0.5) * 16 + laid * 0.25);
+      kImg.data[idx + 1] = clamp255(225 + (f - 0.5) * 15 + laid * 0.25);
+      kImg.data[idx + 2] = clamp255(207 + (f - 0.5) * 14 + laid * 0.22);
+      kImg.data[idx + 3] = 255;
+    }
+  }
+  bCtx.putImageData(bImg, 0, 0);
+  kCtx.putImageData(kImg, 0, 0);
+
+  // Subtle organic cotton rag fibers
+  const rng = mulberry32(677);
+  for (let i = 0; i < 650; i++) {
+    const x = rng() * S, y = rng() * S, a = rng() * Math.PI * 2, len = 6 + rng() * 14;
+    bCtx.strokeStyle = rng() < 0.5 ? 'rgba(210,210,210,0.45)' : 'rgba(65,65,65,0.35)';
+    bCtx.lineWidth = 1.0;
+    bCtx.beginPath(); bCtx.moveTo(x, y); bCtx.lineTo(x + Math.cos(a) * len, y + Math.sin(a) * len); bCtx.stroke();
+    kCtx.strokeStyle = 'rgba(176,162,138,0.16)';
+    kCtx.beginPath(); kCtx.moveTo(x, y); kCtx.lineTo(x + Math.cos(a) * len, y + Math.sin(a) * len); kCtx.stroke();
+  }
+
+  return {
+    bumpMap: finalizeTex(cBmp, false, 5, 2.2, false),
+    backMap: finalizeTex(cBack, true, 5, 2.2, false),
+  };
+}
+
+// Shared static textures
+const lidTopMaps = makeLidTopMaps();
+const lidSkirtMaps = makeLidSkirtMaps();
+const sealMaps = makeSealMaps();
+const cottonMaps = makeCottonPaperMaps();
+
+// Shared Fresnel glass edge contour shader (adds realistic thick refractive dark-olive/warm-amber silhouette!)
+function makeGlassFresnelMat(opacityScale = 1.24) {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.FrontSide,
+    uniforms: {
+      uEdgeColor: { value: new THREE.Color('#1c2118') },   // natural dark-olive glass thickness contour!
+      uSpecColor: { value: new THREE.Color('#fffaf0') },   // soft warm grazing Fresnel sheen
+      uWarmColor: { value: new THREE.Color('#9c6026') },   // faint amber PB internal bounce tint
+      uOpacity:   { value: opacityScale },
+    },
+    vertexShader: `
+      varying vec3 vNormalW;
+      varying vec3 vViewDirW;
+      varying float vLocalY;
+      void main() {
+        vec4 worldPos = modelMatrix * vec4(position, 1.0);
+        vNormalW = normalize(mat3(modelMatrix) * normal);
+        vViewDirW = normalize(cameraPosition - worldPos.xyz);
+        vLocalY = position.y;
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uEdgeColor;
+      uniform vec3 uSpecColor;
+      uniform vec3 uWarmColor;
+      uniform float uOpacity;
+      varying vec3 vNormalW;
+      varying vec3 vViewDirW;
+      varying float vLocalY;
+      void main() {
+        float ndotv = abs(dot(normalize(vNormalW), normalize(vViewDirW)));
+        float fres = pow(1.0 - ndotv, 2.6);
+        float tightRim = pow(1.0 - ndotv, 5.8);
+        // Stronger natural dark contour along mid-wall/base/shoulder against cream background!
+        float baseWeight = smoothstep(0.55, 0.0, vLocalY) * 0.55;
+        float neckWeight = smoothstep(1.65, 2.15, vLocalY) * 0.45;
+        vec3 col = mix(uSpecColor, uEdgeColor, smoothstep(0.18, 0.72, fres));
+        // Blend faint warm honey glass refraction near thick bottom puck & shoulder
+        col = mix(col, uWarmColor, baseWeight * (1.0 - tightRim) * 0.45);
+        // Tiny crisp white window-edge glint near extreme grazing shoulder
+        col = mix(col, uSpecColor, tightRim * 0.42);
+        float alpha = (fres * 0.30 + tightRim * 0.42 + (baseWeight + neckWeight) * fres * 0.25) * uOpacity;
+        gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.72));
+      }
+    `,
+  });
+}
+
+// ============================================================
+// 7. BUILD PHOTOREAL MULTI-PART 350g NUTTORA JAR
+// ============================================================
+function buildJar(labelTex, variant) {
+  const root = new THREE.Group();
+  const pbMaps = makePBVariantMaps(variant);
+  const pbTopMaps = makePBTopMaps(variant);
+
+  // ---------- GLASS GROUP (outer + inner wall + double-helix threads + thick sculpted punt base) ----------
+  const glassGroup = new THREE.Group();
+
+  const outerPts = [
+    new THREE.Vector2(0.00, 0.008),
+    new THREE.Vector2(0.46, 0.006),
+    new THREE.Vector2(0.60, 0.000),
+    new THREE.Vector2(0.675, 0.025),
+    new THREE.Vector2(0.715, 0.095),
+    new THREE.Vector2(0.726, 0.19),
+    new THREE.Vector2(0.726, 1.66),
+    new THREE.Vector2(0.712, 1.77),
+    new THREE.Vector2(0.675, 1.875),
+    new THREE.Vector2(0.622, 1.965),
+    new THREE.Vector2(0.592, 2.025),
+    new THREE.Vector2(0.598, 2.055), // subtle neck collar bead!
+    new THREE.Vector2(0.584, 2.085),
+    new THREE.Vector2(0.584, 2.255),
+    new THREE.Vector2(0.576, 2.282), // rounded pouring lip
+    new THREE.Vector2(0.552, 2.286),
+    new THREE.Vector2(0.536, 2.260),
+    new THREE.Vector2(0.536, 2.040),
+  ];
+  const glassOuterGeo = new THREE.LatheGeometry(outerPts, 96);
+  const glassOuterMat = new THREE.MeshPhysicalMaterial({
+    color: 0xf4f7f1,
+    transparent: true,
+    opacity: MODE === 'exploded' ? 0.16 : 0.14,
+    roughness: 0.025,
+    metalness: 0.04,
+    ior: 1.52,
+    reflectivity: 1.0,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.02,
+    envMapIntensity: 2.55,
+    depthWrite: false,
+    side: THREE.FrontSide,
+  });
+  const glassOuterMesh = new THREE.Mesh(glassOuterGeo, glassOuterMat);
+  glassOuterMesh.renderOrder = 3;
+  glassGroup.add(glassOuterMesh);
+
+  // Subtle Fresnel thickness edge shell (makes glass edges pop cleanly over light cream!)
+  const glassFresMesh = new THREE.Mesh(glassOuterGeo, makeGlassFresnelMat(1.22));
+  glassFresMesh.renderOrder = 4;
+  glassGroup.add(glassFresMesh);
+
+  // Inner glass wall (double-wall thickness visible around shoulder & in exploded view!)
+  const innerPts = [
+    new THREE.Vector2(0.00, 0.165),
+    new THREE.Vector2(0.56, 0.160),
+    new THREE.Vector2(0.655, 0.195),
+    new THREE.Vector2(0.678, 0.27),
+    new THREE.Vector2(0.678, 1.66),
+    new THREE.Vector2(0.658, 1.77),
+    new THREE.Vector2(0.618, 1.87),
+    new THREE.Vector2(0.558, 1.96),
+    new THREE.Vector2(0.536, 2.045),
+    new THREE.Vector2(0.536, 2.26),
+  ];
+  const glassInnerGeo = new THREE.LatheGeometry(innerPts, 72);
+  const glassInnerMat = new THREE.MeshPhysicalMaterial({
+    color: 0xe8ece4,
+    transparent: true,
+    opacity: MODE === 'exploded' ? 0.10 : 0.08,
+    roughness: 0.05,
+    metalness: 0.02,
+    clearcoat: 0.9,
+    clearcoatRoughness: 0.04,
+    envMapIntensity: 1.55,
+    depthWrite: false,
+    side: THREE.BackSide,
+  });
+  const glassInnerMesh = new THREE.Mesh(glassInnerGeo, glassInnerMat);
+  glassInnerMesh.renderOrder = 1;
+  glassGroup.add(glassInnerMesh);
+
+  // Thick sculpted glass base puck with subtle warm-olive / amber thick-glass refraction tint!
+  const basePts = [
+    new THREE.Vector2(0.00, 0.032),
+    new THREE.Vector2(0.42, 0.026),
+    new THREE.Vector2(0.58, 0.004),
+    new THREE.Vector2(0.66, 0.024),
+    new THREE.Vector2(0.708, 0.095),
+    new THREE.Vector2(0.716, 0.155),
+    new THREE.Vector2(0.655, 0.175),
+    new THREE.Vector2(0.54, 0.155),
+    new THREE.Vector2(0.00, 0.162),
+  ];
+  const baseGeo = new THREE.LatheGeometry(basePts, 80);
+  const baseMat = new THREE.MeshPhysicalMaterial({
+    color: variant === 'dark' ? 0xccc2b5 : 0xe4dfd1,
+    transparent: true,
+    opacity: 0.56,
+    roughness: 0.055,
+    metalness: 0.08,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.03,
+    envMapIntensity: 2.2,
+    depthWrite: false,
+  });
+  const basePuck = new THREE.Mesh(baseGeo, baseMat);
+  basePuck.renderOrder = 2;
+  glassGroup.add(basePuck);
+
+  // Thin crisp amber/olive caustic band inside the bottom glass puck edge
+  const causticRing = new THREE.Mesh(
+    new THREE.TorusGeometry(0.642, 0.022, 16, 80),
+    new THREE.MeshPhysicalMaterial({
+      color: variant === 'dark' ? 0x5c4230 : 0xc39252,
+      transparent: true, opacity: 0.42, roughness: 0.06, metalness: 0.12,
+      clearcoat: 1.0, envMapIntensity: 2.0, depthWrite: false,
+    })
+  );
+  causticRing.rotation.x = Math.PI / 2;
+  causticRing.position.y = 0.095;
+  causticRing.renderOrder = 2;
+  glassGroup.add(causticRing);
+
+  // Helical double-lead glass screw threads via TubeGeometry!
+  const threadMat = new THREE.MeshPhysicalMaterial({
+    color: 0xe6ece2,
+    transparent: true,
+    opacity: 0.62,
+    roughness: 0.07,
+    metalness: 0.06,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.04,
+    envMapIntensity: 2.5,
+  });
+  for (let lead = 0; lead < 2; lead++) {
+    const startAng = lead * Math.PI;
+    const pts = [];
+    const segs = 28;
+    for (let i = 0; i <= segs; i++) {
+      const f = i / segs;
+      const ang = startAng + f * Math.PI * 1.15;
+      // Taper slightly inward at ends for realistic molded glass lug!
+      const rad = 0.588 + Math.sin(f * Math.PI) * 0.011;
+      const yy = 2.095 + f * 0.115;
+      pts.push(new THREE.Vector3(Math.sin(ang) * rad, yy, Math.cos(ang) * rad));
+    }
+    const curve = new THREE.CatmullRomCurve3(pts);
+    const tMesh = new THREE.Mesh(new THREE.TubeGeometry(curve, 36, 0.014, 10, false), threadMat);
+    tMesh.renderOrder = 4;
+    glassGroup.add(tMesh);
+  }
+  root.add(glassGroup);
+
+  // ---------- PEANUT BUTTER CORE GROUP (Tactile 2K textures + TRUE arc-length UVs + sculpted spoon-swirl dome!) ----------
+  const fillGroup = new THREE.Group();
+  const fillRawPts = [
+    new THREE.Vector2(0.00, 0.165),
+    new THREE.Vector2(0.57, 0.165),
+    new THREE.Vector2(0.640, 0.198),
+    new THREE.Vector2(0.662, 0.275),
+    new THREE.Vector2(0.662, 1.66),
+    new THREE.Vector2(0.642, 1.765),
+    new THREE.Vector2(0.602, 1.860),
+    new THREE.Vector2(0.538, 1.940),
+    new THREE.Vector2(0.526, 1.965),
+  ];
+  // Compute cumulative arc length along resampled profile so Lathe UVs NEVER stretch!
+  const fillPts = [];
+  const cumLen = [0];
+  let totalArc = 0;
+  for (let i = 0; i < fillRawPts.length - 1; i++) {
+    const p0 = fillRawPts[i], p1 = fillRawPts[i + 1];
+    const d = p0.distanceTo(p1);
+    const steps = Math.max(1, Math.ceil(d / 0.055));
+    for (let s = 0; s < steps; s++) {
+      const pt = p0.clone().lerp(p1, s / steps);
+      if (fillPts.length > 0) {
+        totalArc += pt.distanceTo(fillPts[fillPts.length - 1]);
+        cumLen.push(totalArc);
+      }
+      fillPts.push(pt);
+    }
+  }
+  const lastPt = fillRawPts[fillRawPts.length - 1].clone();
+  totalArc += lastPt.distanceTo(fillPts[fillPts.length - 1]);
+  cumLen.push(totalArc);
+  fillPts.push(lastPt);
+
+  const fillGeo = new THREE.LatheGeometry(fillPts, 80);
+  // Replace V UV with true normalized arc-length from bottom (0) to top (1)!
+  const fUv = fillGeo.attributes.uv;
+  const ringCount = fillPts.length;
+  for (let i = 0; i < fUv.count; i++) {
+    const profIdx = i % ringCount;
+    fUv.setY(i, cumLen[profIdx] / totalArc);
+  }
+  fUv.needsUpdate = true;
+
+  const fillMat = new THREE.MeshPhysicalMaterial({
+    map: pbMaps.map,
+    bumpMap: pbMaps.bumpMap,
+    bumpScale: variant === 'dark' ? 0.044 : (variant === 'jaggery' ? 0.014 : 0.007),
+    roughnessMap: pbMaps.roughnessMap,
+    roughness: variant === 'dark' ? 0.90 : (variant === 'jaggery' ? 0.80 : 0.92),
+    metalness: 0.0,
+    clearcoat: variant === 'jaggery' ? 0.10 : 0.04,
+    clearcoatRoughness: variant === 'jaggery' ? 0.44 : 0.56,
+    envMapIntensity: 0.34,
+  });
+  const fillMesh = new THREE.Mesh(fillGeo, fillMat);
+  fillMesh.castShadow = true;
+  fillMesh.receiveShadow = true;
+  fillMesh.renderOrder = 0;
+  fillGroup.add(fillMesh);
+
+  // Sculpted concentric spoon-swirl dome top (real vertex displacement catches crisp studio highlights!)
+  const domeGeo = new THREE.CircleGeometry(0.534, 80);
+  // Subdivide via Ring / Polar Grid for real smooth 3D spiral ridges! (Winding produces UPWARD +Y normals!)
+  const rings = 24, sectors = 72;
+  const dPos = [], dUV = [], dIdx = [];
+  for (let r = 0; r <= rings; r++) {
+    const rn = r / rings;
+    const rad = rn * 0.528;
+    for (let s = 0; s <= sectors; s++) {
+      const sn = s / sectors;
+      const ang = sn * Math.PI * 2;
+      const x = Math.cos(ang) * rad;
+      const z = Math.sin(ang) * rad;
+      // Gentle crowned spoon-swirl mound peaking subtly at center + concentric ridges tapering smoothly into fill rim!
+      const edgeFade = Math.min(1, rn * 3.5) * Math.min(1, (1.0 - rn) * 5.0);
+      const swirlH = Math.sin(rn * 21.0 - ang * 2.0) * 0.020 * edgeFade;
+      const domeH = (1.0 - rn * rn) * 0.056;
+      const y = 1.965 + domeH + swirlH;
+      dPos.push(x, y, z);
+      dUV.push(0.5 + x / (0.528 * 2.0), 0.5 + z / (0.528 * 2.0));
+    }
+  }
+  const stride = sectors + 1;
+  for (let r = 0; r < rings; r++) {
+    for (let s = 0; s < sectors; s++) {
+      const a = r * stride + s;
+      const b = a + 1;
+      const c = a + stride;
+      const d = c + 1;
+      dIdx.push(a, b, c, b, d, c);
+    }
+  }
+  const swirlGeo = new THREE.BufferGeometry();
+  swirlGeo.setAttribute('position', new THREE.Float32BufferAttribute(dPos, 3));
+  swirlGeo.setAttribute('uv', new THREE.Float32BufferAttribute(dUV, 2));
+  swirlGeo.setIndex(dIdx);
+  swirlGeo.computeVertexNormals();
+  domeGeo.dispose();
+
+  const pbTop = new THREE.Mesh(
+    swirlGeo,
+    new THREE.MeshPhysicalMaterial({
+      map: pbTopMaps.map,
+      bumpMap: pbTopMaps.bumpMap,
+      bumpScale: variant === 'dark' ? 0.032 : 0.024,
+      roughnessMap: pbTopMaps.roughnessMap,
+      roughness: 0.80,
+      metalness: 0.0,
+      clearcoat: 0.22,
+      clearcoatRoughness: 0.36,
+      envMapIntensity: 0.45,
+    })
+  );
+  pbTop.receiveShadow = true;
+  fillGroup.add(pbTop);
+
+  // Real tiny 3D crunchy peanut nibs nestled cleanly inside the top dome of Dark Crunch
+  if (variant === 'dark') {
+    const rngTop = mulberry32(9911);
+    const nibGeo = new THREE.DodecahedronGeometry(0.020, 0);
+    const nibMatP = new THREE.MeshStandardMaterial({ color: 0xb78246, roughness: 0.72, metalness: 0.0 });
+    const nibMatC = new THREE.MeshStandardMaterial({ color: 0x220f08, roughness: 0.34, metalness: 0.05 });
+    for (let i = 0; i < 24; i++) {
+      const ang = i * 2.39996;
+      const rn = 0.16 + Math.sqrt(i / 24) * 0.64;
+      const m = new THREE.Mesh(nibGeo, i % 3 === 0 ? nibMatC : nibMatP);
+      const rad = rn * 0.47;
+      m.position.set(Math.cos(ang) * rad, 1.954 + (1 - rn * rn) * 0.044, Math.sin(ang) * rad);
+      m.scale.set(0.8 + rngTop() * 0.55, 0.38 + rngTop() * 0.26, 0.7 + rngTop() * 0.55);
+      m.rotation.set(rngTop() * 3, rngTop() * 3, rngTop() * 3);
+      fillGroup.add(m);
+    }
+  }
+  root.add(fillGroup);
+
+  // ---------- TACTILE COTTON-PAPER WRAP LABEL (Outer printed + Inner blank cream backing + Edge rims!) ----------
+  const labelGroup = new THREE.Group();
+  const lblH = 1.06;
+  const lblY = 0.94;
+  const rOut = 0.736;
+  const rIn = 0.728;
+
+  const lblOutMesh = new THREE.Mesh(
+    new THREE.CylinderGeometry(rOut, rOut, lblH, 108, 1, true),
+    new THREE.MeshStandardMaterial({
+      map: labelTex,
+      bumpMap: cottonMaps.bumpMap,
+      bumpScale: 0.007,
+      roughness: 0.94,
+      metalness: 0.0,
+      envMapIntensity: 0.22,
+      side: THREE.FrontSide,
+    })
+  );
+  lblOutMesh.position.y = lblY;
+  lblOutMesh.rotation.y = Math.PI; // Rotate 180° so u=0.5 (NUTTORA front panel!) faces +Z camera!
+  lblOutMesh.castShadow = true;
+  lblOutMesh.receiveShadow = true;
+  labelGroup.add(lblOutMesh);
+
+  // Clean unprinted warm cotton-paper interior backing (no backwards mirrored text in exploded view!)
+  const lblInMesh = new THREE.Mesh(
+    new THREE.CylinderGeometry(rIn, rIn, lblH, 96, 1, true),
+    new THREE.MeshStandardMaterial({
+      map: cottonMaps.backMap,
+      bumpMap: cottonMaps.bumpMap,
+      bumpScale: 0.005,
+      roughness: 0.96,
+      metalness: 0.0,
+      envMapIntensity: 0.28,
+      side: THREE.BackSide,
+    })
+  );
+  lblInMesh.position.y = lblY;
+  labelGroup.add(lblInMesh);
+
+  // Subtle cream cardstock paper-edge thickness rims (top + bottom)
+  const edgeMat = new THREE.MeshStandardMaterial({ color: 0xf4ecda, roughness: 0.90, metalness: 0.0, side: THREE.DoubleSide });
+  for (const s of [1, -1]) {
+    const rim = new THREE.Mesh(new THREE.RingGeometry(rIn, rOut, 96), edgeMat);
+    rim.rotation.x = -Math.PI / 2;
+    rim.position.y = lblY + s * (lblH / 2);
+    labelGroup.add(rim);
+  }
+  root.add(labelGroup);
+
+  // ---------- EMBOSSED TAMPER-EVIDENT FOIL SEAL ----------
+  const sealGroup = new THREE.Group();
+  const sealTopMat = new THREE.MeshPhysicalMaterial({
+    map: sealMaps.map,
+    bumpMap: sealMaps.bumpMap,
+    bumpScale: 0.012,
+    roughnessMap: sealMaps.roughnessMap,
+    roughness: 0.42,
+    metalness: 0.56,
+    envMapIntensity: 1.45,
+  });
+  const sealRimMat = new THREE.MeshStandardMaterial({
+    color: 0xd8cdb8, roughness: 0.28, metalness: 0.78, envMapIntensity: 1.6,
+  });
+  const sealBottomMat = new THREE.MeshStandardMaterial({
+    color: 0xf0eadc, roughness: 0.65, metalness: 0.12,
+  });
+  const sealDisc = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.580, 0.582, 0.022, 80),
+    [sealRimMat, sealTopMat, sealBottomMat]
+  );
+  sealDisc.castShadow = true;
+  sealGroup.add(sealDisc);
+
+  // Folded tactile foil pull-tab on right rim
+  const tab = new THREE.Mesh(
+    new THREE.BoxGeometry(0.18, 0.012, 0.13),
+    new THREE.MeshPhysicalMaterial({
+      color: 0xeadec4, roughness: 0.30, metalness: 0.68, clearcoat: 0.35, envMapIntensity: 1.45,
+    })
+  );
+  tab.position.set(0.51, 0.012, 0.08);
+  tab.rotation.set(0.08, 0.28, -0.22);
+  sealGroup.add(tab);
+  sealGroup.position.y = 2.295;
+  root.add(sealGroup);
+
+  // ---------- POWDER-COATED FOREST-GREEN METAL LID (Chamfered Lathe + 72 Rounded Knurls + Brass Groove + Hollow Underside!) ----------
+  const lidGroup = new THREE.Group();
+  const lidMetalMat = new THREE.MeshPhysicalMaterial({
+    color: 0x1e3929,
+    bumpMap: lidSkirtMaps.bumpMap,
+    bumpScale: 0.006,
+    roughnessMap: lidSkirtMaps.roughnessMap,
+    roughness: 0.50,
+    metalness: 0.32,
+    clearcoat: 0.14,
+    clearcoatRoughness: 0.38,
+    envMapIntensity: 1.05,
+  });
+
+  // Sculpted hollow double-wall lid shell (real underside thickness & sealing liner visible in exploded view!)
+  const lidProfile = [
+    new THREE.Vector2(0.592, 2.092), // inner skirt curl
+    new THREE.Vector2(0.618, 2.078), // rolled bottom lip!
+    new THREE.Vector2(0.648, 2.088),
+    new THREE.Vector2(0.656, 2.118),
+    new THREE.Vector2(0.648, 2.305),
+    new THREE.Vector2(0.635, 2.345), // chamfered upper shoulder!
+    new THREE.Vector2(0.605, 2.372),
+    new THREE.Vector2(0.590, 2.372),
+    new THREE.Vector2(0.586, 2.356), // tiny recessed groove for hairline gold ring!
+    new THREE.Vector2(0.578, 2.372),
+    new THREE.Vector2(0.000, 2.372),
+  ];
+  const lidShell = new THREE.Mesh(new THREE.LatheGeometry(lidProfile, 96), lidMetalMat);
+  lidShell.castShadow = true;
+  lidShell.receiveShadow = true;
+  lidGroup.add(lidShell);
+
+  // Subtle recessed underside cavity + food-safe cream plastisol sealing gasket (visible from below in exploded!)
+  const lidInnerSide = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.598, 0.598, 0.24, 64, 1, true),
+    new THREE.MeshStandardMaterial({ color: 0x1e3326, roughness: 0.55, metalness: 0.45, side: THREE.BackSide })
+  );
+  lidInnerSide.position.y = 2.215;
+  lidGroup.add(lidInnerSide);
+
+  const gasketRing = new THREE.Mesh(
+    new THREE.TorusGeometry(0.565, 0.022, 12, 64),
+    new THREE.MeshStandardMaterial({ color: 0xeee6d6, roughness: 0.72, metalness: 0.0 })
+  );
+  gasketRing.rotation.x = Math.PI / 2;
+  gasketRing.position.y = 2.29;
+  lidGroup.add(gasketRing);
+
+  const innerCeiling = new THREE.Mesh(
+    new THREE.CircleGeometry(0.596, 64),
+    new THREE.MeshStandardMaterial({ color: 0xc9beab, roughness: 0.65, metalness: 0.22 })
+  );
+  innerCeiling.rotation.x = Math.PI / 2;
+  innerCeiling.position.y = 2.315;
+  lidGroup.add(innerCeiling);
+
+  // Hairline brushed gold metallic accent ring nestled around upper shoulder groove
+  const goldAccent = new THREE.Mesh(
+    new THREE.TorusGeometry(0.642, 0.0065, 10, 96),
+    new THREE.MeshPhysicalMaterial({
+      color: 0xd4a65e, roughness: 0.24, metalness: 0.88, envMapIntensity: 1.9,
+    })
+  );
+  goldAccent.rotation.x = Math.PI / 2;
+  goldAccent.position.y = 2.326;
+  lidGroup.add(goldAccent);
+
+  // Crisp embossed top NUTTORA disc
+  const lidTop = new THREE.Mesh(
+    new THREE.CircleGeometry(0.586, 80),
+    new THREE.MeshPhysicalMaterial({
+      map: lidTopMaps.map,
+      bumpMap: lidTopMaps.bumpMap,
+      bumpScale: 0.011,
+      metalnessMap: lidTopMaps.metalnessMap,
+      metalness: 0.86,
+      roughnessMap: lidTopMaps.roughnessMap,
+      roughness: 0.88,
+      clearcoat: 0.16,
+      clearcoatRoughness: 0.34,
+      envMapIntensity: 1.08,
+    })
+  );
+  lidTop.rotation.x = -Math.PI / 2;
+  lidTop.position.y = 2.374;
+  lidGroup.add(lidTop);
+
+  // 72 sharp rounded knurled ribs around lid barrel via single InstancedMesh!
+  const ribGeo = new THREE.CylinderGeometry(0.0115, 0.0115, 0.168, 8);
+  const ribMat = new THREE.MeshPhysicalMaterial({
+    color: 0x193123, roughness: 0.42, metalness: 0.38, clearcoat: 0.18, clearcoatRoughness: 0.32, envMapIntensity: 1.15,
+  });
+  const knurlCount = 72;
+  const knurls = new THREE.InstancedMesh(ribGeo, ribMat, knurlCount);
+  const dummy = new THREE.Object3D();
+  for (let i = 0; i < knurlCount; i++) {
+    const a = (i / knurlCount) * Math.PI * 2;
+    dummy.position.set(Math.sin(a) * 0.651, 2.212, Math.cos(a) * 0.651);
+    dummy.rotation.set(0, a, 0);
+    dummy.updateMatrix();
+    knurls.setMatrixAt(i, dummy.matrix);
+  }
+  knurls.instanceMatrix.needsUpdate = true;
+  lidGroup.add(knurls);
+
+  root.add(lidGroup);
+
+  return { root, glassGroup, fillGroup, labelGroup, sealGroup, lidGroup };
+}
+
+// ============================================================
+// 8. ANIMATION, FRAMING & ANCHOR PROJECTION
+// ============================================================
+function easeInOutCubic(x) {
+  return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+}
+function easeOutCubic(x) { return 1 - Math.pow(1 - x, 3); }
+
+function loadTex(url) {
+  return new Promise((res, rej) => {
+    new THREE.TextureLoader().load(url, (t) => {
+      t.colorSpace = THREE.SRGBColorSpace;
+      t.anisotropy = MAX_ANISO;
+      res(t);
+    }, undefined, rej);
+  });
+}
+
+let jars = {};
+let aoMeshes = {};
+let anchorsLog = {};
+
+function proj(vec3) {
+  const v = vec3.clone().project(camera);
+  return { x: +( (v.x * 0.5 + 0.5) * W ).toFixed(1), y: +( (-v.y * 0.5 + 0.5) * H ).toFixed(1) };
+}
+
+function renderAt(t) {
+  const p = clamp01(t / DUR);
+
+  if (MODE === 'turntable') {
+    const j = jars.classic;
+    // Smooth showcase 360° orbit showing front -> Concept Spec -> Our Promise -> crisp front!
+    const rot = -0.26 + easeInOutCubic(p) * (Math.PI * 2 + 0.26);
+    j.root.rotation.y = rot;
+    j.root.position.set(0, 0, 0);
+    const camY = 2.28 - Math.sin(p * Math.PI) * 0.14;
+    const camZ = 9.05 - Math.sin(p * Math.PI) * 0.32;
+    camera.position.set(0, camY, camZ);
+    camera.lookAt(0, 1.30, 0);
+  } else if (MODE === 'exploded') {
+    const j = jars.classic;
+    const expIn = easeOutCubic(clamp01((t - 0.15) / 1.65));
+    const expBack = easeInOutCubic(clamp01((t - 4.75) / 0.70)) * 0.16;
+    const e = expIn - expBack;
+
+    j.root.rotation.y = -0.14 + Math.sin(p * Math.PI) * 0.18;
+    // Lid rises high and tilts gently back so viewer sees rolled lower lip & cream sealing liner!
+    const lidRx = -e * 0.28;
+    const lidRz = -e * 0.04;
+    j.lidGroup.rotation.set(lidRx, 0, lidRz);
+    j.lidGroup.position.set(
+      Math.sin(lidRz) * 2.22,
+      e * 1.48 + (1 - Math.cos(lidRx)) * 2.22,
+      -Math.sin(lidRx) * 2.22
+    );
+
+    // Foil seal floats cleanly between lid & glass, angled slightly toward camera so "SEALED FOR FRESHNESS" reads upright!
+    j.sealGroup.position.set(-e * 0.04, 2.295 + e * 0.78, e * 0.12);
+    j.sealGroup.rotation.set(e * 0.44, -e * 0.08, -e * 0.04);
+
+    // Thick-walled clear glass jar lowered slightly over travertine plinth; PB core stays physically seated inside glass (ZERO clipping or milky seam!)
+    j.glassGroup.position.set(0, -e * 0.38, 0);
+    j.fillGroup.position.set(0, -e * 0.34, 0);
+
+    // Tactile cotton-paper sleeve clears front of glass/PB COMPLETELY (dist = 1.58 > 1.462 -> ZERO intersection!)
+    j.labelGroup.position.set(e * 0.56, -e * 0.18, e * 1.48);
+    j.labelGroup.rotation.set(e * 0.03, -e * 0.18, e * 0.02);
+
+    // Soft floating AO shadow under exploded assembly grows softer as jar lifts
+    if (aoMeshes.exploded) {
+      aoMeshes.exploded.material.opacity = 0.52 - e * 0.22;
+      aoMeshes.exploded.scale.setScalar(1.0 + e * 0.28);
+    }
+
+    // Elevated editorial 3/4 camera angle so viewer sees sculpted spoon-swirl PB dome right inside open glass mouth + upright foil seal + hollow lid liner!
+    camera.position.set(-0.24 + Math.sin(p * Math.PI) * 0.46, 4.10 + e * 0.55, 11.75 + e * 1.35);
+    camera.lookAt(0.06, 1.48 + e * 0.26, 0);
+
+    j.root.updateMatrixWorld(true);
+    camera.updateMatrixWorld(true);
+    const getWorld = (obj, lx, ly, lz) => obj.localToWorld(new THREE.Vector3(lx, ly, lz));
+    anchorsLog[Math.round(t * FPS)] = {
+      lid:   proj(getWorld(j.lidGroup,   0.64, 2.24, 0.0)),
+      seal:  proj(getWorld(j.sealGroup, -0.56, 0.00, 0.08)),
+      fill:  proj(getWorld(j.fillGroup,  0.60, 1.65, 0.22)),
+      label: proj(getWorld(j.labelGroup, 0.00, 0.94, 0.74)),
+      glass: proj(getWorld(j.glassGroup,-0.70, 0.34, 0.0)),
+    };
+  } else if (MODE === 'lineup') {
+    const enterC = easeOutCubic(clamp01(t / 1.15));
+    const enterD = easeOutCubic(clamp01((t - 0.12) / 1.10));
+    const enterJ = easeOutCubic(clamp01((t - 0.22) / 1.10));
+    const sway = Math.sin(p * Math.PI) * 0.10;
+
+    jars.classic.root.position.set(0, (1 - enterC) * -0.35, 0.52);
+    jars.classic.root.rotation.y = 0.0 + sway * 0.35;
+    jars.dark.root.position.set(-1.74, (1 - enterD) * -0.42, -0.26);
+    jars.dark.root.rotation.y = 0.20 + sway * 0.30;
+    jars.jaggery.root.position.set(1.74, (1 - enterJ) * -0.42, -0.26);
+    jars.jaggery.root.rotation.y = -0.20 + sway * 0.30;
+
+    aoMeshes.classic.position.set(jars.classic.root.position.x, 0.004, jars.classic.root.position.z);
+    aoMeshes.dark.position.set(jars.dark.root.position.x, 0.004, jars.dark.root.position.z);
+    aoMeshes.jaggery.position.set(jars.jaggery.root.position.x, 0.004, jars.jaggery.root.position.z);
+
+    camera.position.set(Math.sin((p - 0.5) * 0.65) * 0.60, 3.30, 17.5 - p * 0.85);
+    camera.lookAt(0, 1.50, 0);
+  } else if (MODE === 'launch_hero') {
+    const j = jars.classic;
+    j.root.position.set(0, -0.15, 0);
+    j.root.rotation.y = -0.20 + easeInOutCubic(p) * 0.40;
+    camera.position.set(0, 2.55, 11.4 - easeOutCubic(p) * 0.48);
+    camera.lookAt(0, 2.02, 0);
+  }
+
+  renderer.render(scene, camera);
+}
+
+async function main() {
+  await document.fonts.ready;
+  const loads = [loadTex('assets/labels/classic_creamy_wrap.png')];
+  if (MODE === 'lineup') {
+    loads.push(loadTex('assets/labels/dark_crunch_wrap.png'));
+    loads.push(loadTex('assets/labels/jaggery_gold_wrap.png'));
+  }
+  const textures = await Promise.all(loads);
+
+  jars.classic = buildJar(textures[0], 'classic');
+  scene.add(jars.classic.root);
+
+  if (MODE === 'turntable') {
+    aoMeshes.classic = makeJarAO(0, 0.0, 0, 1.0, 0.82);
+    scene.add(aoMeshes.classic);
+  } else if (MODE === 'launch_hero') {
+    aoMeshes.classic = makeJarAO(0, -0.15, 0, 1.02, 0.80);
+    scene.add(aoMeshes.classic);
+  } else if (MODE === 'exploded') {
+    aoMeshes.exploded = makeJarAO(0, -0.62, 0, 1.18, 0.52);
+    scene.add(aoMeshes.exploded);
+  } else if (MODE === 'lineup') {
+    jars.dark = buildJar(textures[1], 'dark');
+    jars.jaggery = buildJar(textures[2], 'jaggery');
+    scene.add(jars.dark.root);
+    scene.add(jars.jaggery.root);
+    aoMeshes.classic = makeJarAO(0, 0.0, 0.52, 0.96, 0.80);
+    aoMeshes.dark = makeJarAO(-1.74, 0.0, -0.26, 0.96, 0.78);
+    aoMeshes.jaggery = makeJarAO(1.74, 0.0, -0.26, 0.96, 0.78);
+    scene.add(aoMeshes.classic, aoMeshes.dark, aoMeshes.jaggery);
+  }
+
+  if (TEST_T !== null) {
+    renderAt(parseFloat(TEST_T));
+    if (SAVE) {
+      const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
+      await fetch(`/save?name=${MODE}_test.png`, { method: 'POST', body: blob });
+      if (MODE === 'exploded') {
+        await fetch(`/save_json?name=exploded_test_anchors.json`, { method: 'POST', body: JSON.stringify(anchorsLog) });
+      }
+      await fetch('/done', { method: 'POST', body: '{}' });
+    }
+    return;
+  }
+
+  const totalFrames = Math.round(DUR * FPS);
+  for (let i = 0; i < totalFrames; i++) {
+    renderAt(i / FPS);
+    if (SAVE) {
+      const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.96));
+      await fetch(`/save?name=${MODE}/f_${String(i).padStart(4, '0')}.jpg`, { method: 'POST', body: blob });
+    }
+  }
+  if (SAVE) {
+    await fetch(`/save_json?name=${MODE}_anchors.json`, { method: 'POST', body: JSON.stringify(anchorsLog) });
+    await fetch('/done', { method: 'POST', body: 'ok' });
+  }
+}
+
+main().catch(e => {
+  console.error(e);
+  if (SAVE) fetch('/done?err=' + encodeURIComponent(String(e)), { method: 'POST', body: '' });
+});
+</script>
+</body>
+</html>
