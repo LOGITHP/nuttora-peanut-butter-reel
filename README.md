@@ -2,7 +2,7 @@
 
 Reproducible Python + Three.js + FFmpeg pipeline for a **48-second, `2160×3840` (9:16), `30 fps`** product launch reel for **Nuttora Peanut Butter** (*"Purely Roasted. Honestly Spread."*).
 
-> **Final 4K Rendered Video (Google Drive):** [Watch / Download `nuttora_peanut_butter_4k_reel.mp4`](https://drive.google.com/open?id=1V-iumRnrexV-Dhu67vvMs9vJMmggyGbv&usp=drive_fs)
+> **Final 4K Rendered Video (YouTube):** [Watch / Download `nuttora_peanut_butter_4k_reel.mp4`](https://youtube.com/shorts/jIAkz8RFHlk)
 
 ![Final 4K Contact Sheet](nuttora-reel/assets/debug/final_4k_contact_sheet.jpg)
 
